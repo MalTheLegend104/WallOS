@@ -59,14 +59,14 @@ static void update_terminal_prefix(void) {
  *
  * @return false if the resolved path would not fit in 'out' (out is left unspecified on failure).
  */
-static bool resolve_path(const char* input, char* out, size_t out_size) {
+static bool resolve_path(const char* cwd, const char* input_file, char* out, size_t out_size) {
 	char combined[VFS_PATH_MAX * 2];
 
-	if (input[0] == '/') {
-		if (strlen(input) >= sizeof(combined)) return false;
-		strcpy(combined, input);
+	if (input_file[0] == '/') {
+		if (strlen(input_file) >= sizeof(combined)) return false;
+		strcpy(combined, input_file);
 	} else {
-		int n = snprintf(combined, sizeof(combined), "%s%s%s", cwd, (strcmp(cwd, "/") == 0) ? "" : "/", input);
+		int n = snprintf(combined, sizeof(combined), "%s%s%s", cwd, (strcmp(cwd, "/") == 0) ? "" : "/", input_file);
 		if (n < 0 || (size_t) n >= sizeof(combined)) return false;
 	}
 
@@ -120,7 +120,7 @@ static bool resolve_path(const char* input, char* out, size_t out_size) {
 
 /** Resolve 'raw' into 'out' (size out_size), printing an error and returning false on failure. */
 static bool resolve_path_or_report(const char* raw, char* out, size_t out_size) {
-	if (!resolve_path(raw, out, out_size)) {
+	if (!resolve_path(cwd, raw, out, out_size)) {
 		printf("Error: resolved path too long.\n");
 		return false;
 	}

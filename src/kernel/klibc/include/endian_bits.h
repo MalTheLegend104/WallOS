@@ -1,8 +1,13 @@
 #ifndef ENDIAN_BITS_H
 #define ENDIAN_BITS_H
 
-#include <stdint.h>
+#ifndef WALLOS_BIG_ENDIAN
+#define WALLOS_BIG_ENDIAN false
+#endif // WALLOS_BIG_ENDIAN
+
+#include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 // ------------------------------------------------------------------------------------------------
 // Read/Write (8/16/24/32/64)
@@ -15,35 +20,167 @@ static inline void write8(void* addr, uint8_t val) { *(uint8_t*) addr = val; }
 
 /* 16-bit */
 
-static inline uint16_t read16le(const void* addr) { const uint8_t* p = (const uint8_t*) addr; return (uint16_t) (p[0] | (p[1] << 8)); }
-static inline uint16_t read16be(const void* addr) { const uint8_t* p = (const uint8_t*) addr; return (uint16_t) ((p[0] << 8) | p[1]); }
+static inline uint16_t read16le(const void* addr) {
+	const uint8_t* p = (const uint8_t*) addr;
+	return (uint16_t) (p[0] | (p[1] << 8));
+}
+static inline uint16_t read16be(const void* addr) {
+	const uint8_t* p = (const uint8_t*) addr;
+	return (uint16_t) ((p[0] << 8) | p[1]);
+}
 
-static inline void write16le(void* addr, uint16_t val) { uint8_t* p = (uint8_t*) addr; p[0] = (uint8_t) (val); p[1] = (uint8_t) (val >> 8); }
-static inline void write16be(void* addr, uint16_t val) { uint8_t* p = (uint8_t*) addr; p[0] = (uint8_t) (val >> 8); p[1] = (uint8_t) (val); }
+static inline void write16le(void* addr, uint16_t val) {
+	uint8_t* p = (uint8_t*) addr;
+	p[0] = (uint8_t) (val);
+	p[1] = (uint8_t) (val >> 8);
+}
+static inline void write16be(void* addr, uint16_t val) {
+	uint8_t* p = (uint8_t*) addr;
+	p[0] = (uint8_t) (val >> 8);
+	p[1] = (uint8_t) (val);
+}
 
 /* 24-bit (stored as uint32_t) */
 
-static inline uint32_t read24le(const void* addr) { const uint8_t* p = (const uint8_t*) addr; return (uint32_t) (p[0] | (p[1] << 8) | (p[2] << 16)); }
-static inline uint32_t read24be(const void* addr) { const uint8_t* p = (const uint8_t*) addr; return (uint32_t) ((p[0] << 16) | (p[1] << 8) | p[2]); }
+static inline uint32_t read24le(const void* addr) {
+	const uint8_t* p = (const uint8_t*) addr;
+	return (uint32_t) (p[0] | (p[1] << 8) | (p[2] << 16));
+}
+static inline uint32_t read24be(const void* addr) {
+	const uint8_t* p = (const uint8_t*) addr;
+	return (uint32_t) ((p[0] << 16) | (p[1] << 8) | p[2]);
+}
 
-static inline void write24le(void* addr, uint32_t val) { uint8_t* p = (uint8_t*) addr; p[0] = (uint8_t) (val); p[1] = (uint8_t) (val >> 8); p[2] = (uint8_t) (val >> 16); }
-static inline void write24be(void* addr, uint32_t val) { uint8_t* p = (uint8_t*) addr; p[0] = (uint8_t) (val >> 16); p[1] = (uint8_t) (val >> 8); p[2] = (uint8_t) (val); }
+static inline void write24le(void* addr, uint32_t val) {
+	uint8_t* p = (uint8_t*) addr;
+	p[0] = (uint8_t) (val);
+	p[1] = (uint8_t) (val >> 8);
+	p[2] = (uint8_t) (val >> 16);
+}
+static inline void write24be(void* addr, uint32_t val) {
+	uint8_t* p = (uint8_t*) addr;
+	p[0] = (uint8_t) (val >> 16);
+	p[1] = (uint8_t) (val >> 8);
+	p[2] = (uint8_t) (val);
+}
 
 /* 32-bit */
 
-static inline uint32_t read32le(const void* addr) { const uint8_t* p = (const uint8_t*) addr; return (uint32_t) p[0] | ((uint32_t) p[1] << 8) | ((uint32_t) p[2] << 16) | ((uint32_t) p[3] << 24); }
-static inline uint32_t read32be(const void* addr) { const uint8_t* p = (const uint8_t*) addr; return ((uint32_t) p[0] << 24) | ((uint32_t) p[1] << 16) | ((uint32_t) p[2] << 8) | (uint32_t) p[3]; }
+static inline uint32_t read32le(const void* addr) {
+	const uint8_t* p = (const uint8_t*) addr;
+	return (uint32_t) p[0] | ((uint32_t) p[1] << 8) | ((uint32_t) p[2] << 16) | ((uint32_t) p[3] << 24);
+}
+static inline uint32_t read32be(const void* addr) {
+	const uint8_t* p = (const uint8_t*) addr;
+	return ((uint32_t) p[0] << 24) | ((uint32_t) p[1] << 16) | ((uint32_t) p[2] << 8) | (uint32_t) p[3];
+}
 
-static inline void write32le(void* addr, uint32_t val) { uint8_t* p = (uint8_t*) addr; p[0] = (uint8_t) (val); p[1] = (uint8_t) (val >> 8); p[2] = (uint8_t) (val >> 16); p[3] = (uint8_t) (val >> 24); }
-static inline void write32be(void* addr, uint32_t val) { uint8_t* p = (uint8_t*) addr; p[0] = (uint8_t) (val >> 24); p[1] = (uint8_t) (val >> 16); p[2] = (uint8_t) (val >> 8); p[3] = (uint8_t) (val); }
+static inline void write32le(void* addr, uint32_t val) {
+	uint8_t* p = (uint8_t*) addr;
+	p[0] = (uint8_t) (val);
+	p[1] = (uint8_t) (val >> 8);
+	p[2] = (uint8_t) (val >> 16);
+	p[3] = (uint8_t) (val >> 24);
+}
+static inline void write32be(void* addr, uint32_t val) {
+	uint8_t* p = (uint8_t*) addr;
+	p[0] = (uint8_t) (val >> 24);
+	p[1] = (uint8_t) (val >> 16);
+	p[2] = (uint8_t) (val >> 8);
+	p[3] = (uint8_t) (val);
+}
 
 /* 64-bit */
 
-static inline uint64_t read64le(const void* addr) { const uint8_t* p = (const uint8_t*) addr; uint64_t v = 0; for (int i = 7; i >= 0; i--) v = (v << 8) | p[i]; return v; }
-static inline uint64_t read64be(const void* addr) { const uint8_t* p = (const uint8_t*) addr; uint64_t v = 0; for (int i = 0; i < 8; i++) v = (v << 8) | p[i]; return v; }
+static inline uint64_t read64le(const void* addr) {
+	const uint8_t* p = (const uint8_t*) addr;
+	uint64_t v = 0;
+	for (int i = 7; i >= 0; i--) v = (v << 8) | p[i];
+	return v;
+}
+static inline uint64_t read64be(const void* addr) {
+	const uint8_t* p = (const uint8_t*) addr;
+	uint64_t v = 0;
+	for (int i = 0; i < 8; i++) v = (v << 8) | p[i];
+	return v;
+}
 
-static inline void write64le(void* addr, uint64_t val) { uint8_t* p = (uint8_t*) addr; for (int i = 0; i < 8; i++) p[i] = (uint8_t) (val >> (8 * i)); }
-static inline void write64be(void* addr, uint64_t val) { uint8_t* p = (uint8_t*) addr; for (int i = 0; i < 8; i++) p[i] = (uint8_t) (val >> (8 * (7 - i))); }
+static inline void write64le(void* addr, uint64_t val) {
+	uint8_t* p = (uint8_t*) addr;
+	for (int i = 0; i < 8; i++) p[i] = (uint8_t) (val >> (8 * i));
+}
+static inline void write64be(void* addr, uint64_t val) {
+	uint8_t* p = (uint8_t*) addr;
+	for (int i = 0; i < 8; i++) p[i] = (uint8_t) (val >> (8 * (7 - i)));
+}
+
+// ------------------------------------------------------------------------------------------------
+// Runtime Read/Write (8/16/24/32/64)
+// ------------------------------------------------------------------------------------------------
+
+/* 8-bit: is_le is ignored (a single byte has no endianness), but it's accepted so generic code can
+ * call the same signature for every width. */
+static inline uint8_t read8_endian(const void* addr, bool is_le) {
+	(void) is_le;
+	return read8(addr);
+}
+
+static inline void write8_endian(void* addr, uint8_t val, bool is_le) {
+	(void) is_le;
+	write8(addr, val);
+}
+
+/* 16-bit */
+static inline uint16_t read16_endian(const void* addr, bool is_le) {
+	return is_le ? read16le(addr) : read16be(addr);
+}
+
+static inline void write16_endian(void* addr, uint16_t val, bool is_le) {
+	if (is_le) {
+		write16le(addr, val);
+	} else {
+		write16be(addr, val);
+	}
+}
+
+/* 24-bit (stored as uint32_t) */
+static inline uint32_t read24_endian(const void* addr, bool is_le) {
+	return is_le ? read24le(addr) : read24be(addr);
+}
+
+static inline void write24_endian(void* addr, uint32_t val, bool is_le) {
+	if (is_le) {
+		write24le(addr, val);
+	} else {
+		write24be(addr, val);
+	}
+}
+
+/* 32-bit */
+static inline uint32_t read32_endian(const void* addr, bool is_le) {
+	return is_le ? read32le(addr) : read32be(addr);
+}
+
+static inline void write32_endian(void* addr, uint32_t val, bool is_le) {
+	if (is_le) {
+		write32le(addr, val);
+	} else {
+		write32be(addr, val);
+	}
+}
+
+/* 64-bit */
+static inline uint64_t read64_endian(const void* addr, bool is_le) {
+	return is_le ? read64le(addr) : read64be(addr);
+}
+
+static inline void write64_endian(void* addr, uint64_t val, bool is_le) {
+	if (is_le) {
+		write64le(addr, val);
+	} else {
+		write64be(addr, val);
+	}
+}
 
 // ------------------------------------------------------------------------------------------------
 // Bit operations
@@ -254,7 +391,7 @@ static inline void mmio_write64_split(volatile void* addr, uint64_t value) {
  */
 static inline void mmio_write64(volatile void* addr, uint64_t value) {
 #ifdef WALLOS_HAS_64_BIT_MMIO
-	* (volatile uint64_t*) addr = value;
+	*(volatile uint64_t*) addr = value;
 #else
 	mmio_write64_split(addr, value);
 #endif
@@ -278,8 +415,8 @@ static inline void mmio_write64(volatile void* addr, uint64_t value) {
 static inline uint32_t mmio_readN_as32(const volatile void* addr, size_t field_size) {
 	uintptr_t raw = (uintptr_t) addr;
 	uintptr_t aligned = raw & ~((uintptr_t) 0x3);
-	unsigned  byte_off = (unsigned) (raw - aligned);
-	unsigned  shift = byte_off * 8;
+	unsigned byte_off = (unsigned) (raw - aligned);
+	unsigned shift = byte_off * 8;
 
 	uint32_t dword = mmio_read32((const volatile void*) aligned);
 
@@ -309,8 +446,8 @@ static inline uint16_t mmio_read16_as32(const volatile void* addr) {
 static inline void mmio_writeN_as32(volatile void* addr, size_t field_size, uint32_t value) {
 	uintptr_t raw = (uintptr_t) addr;
 	uintptr_t aligned = raw & ~((uintptr_t) 0x3);
-	unsigned  byte_off = (unsigned) (raw - aligned);
-	unsigned  shift = byte_off * 8;
+	unsigned byte_off = (unsigned) (raw - aligned);
+	unsigned shift = byte_off * 8;
 
 	uint32_t mask = (uint32_t) (BITS_MASK(field_size * 8) << shift);
 	uint32_t dword = mmio_read32((const volatile void*) aligned);
@@ -339,10 +476,7 @@ static inline uint16_t bswap16(uint16_t val) {
 
 /* Reverses the byte order of a 32-bit value. */
 static inline uint32_t bswap32(uint32_t val) {
-	return ((val >> 24) & 0x000000FFUL) |
-		((val >> 8) & 0x0000FF00UL) |
-		((val << 8) & 0x00FF0000UL) |
-		((val << 24) & 0xFF000000UL);
+	return ((val >> 24) & 0x000000FFUL) | ((val >> 8) & 0x0000FF00UL) | ((val << 8) & 0x00FF0000UL) | ((val << 24) & 0xFF000000UL);
 }
 
 /* Reverses the byte order of a 64-bit value. */
@@ -391,8 +525,8 @@ static inline uint64_t be64_to_cpu(uint64_t val) { return cpu_to_be64(val); }
 // Common field masks
 // ------------------------------------------------------------------------------------------------
 
-#define MASK_8_LOWER_HALF  ((uint8_t)  GENMASK(3, 0))   /* 0x0F */
-#define MASK_8_UPPER_HALF  ((uint8_t)  GENMASK(7, 4))   /* 0xF0 */
+#define MASK_8_LOWER_HALF ((uint8_t) GENMASK(3, 0))   /* 0x0F */
+#define MASK_8_UPPER_HALF ((uint8_t) GENMASK(7, 4))   /* 0xF0 */
 
 #define MASK_16_LOWER_HALF ((uint16_t) GENMASK(7, 0))   /* 0x00FF */
 #define MASK_16_UPPER_HALF ((uint16_t) GENMASK(15, 8))  /* 0xFF00 */
@@ -440,7 +574,7 @@ static inline uint64_t be64_to_cpu(uint64_t val) { return cpu_to_be64(val); }
  *
  * Example: reg |= FIELD_PREP(0x30, 2); // produces 0x20
  */
-#define FIELD_PREP(mask, val) (((unsigned long)(val) << __builtin_ctzl(mask)) & (mask))
+#define FIELD_PREP(mask, val) (((unsigned long) (val) << __builtin_ctzl(mask)) & (mask))
 
 /* Replaces the bitfield selected by mask with val.
  * Performs a read-modify-write. All other bits are preserved.
@@ -465,18 +599,12 @@ static inline uint8_t bin_to_bcd8(uint8_t bin) {
 
 /* Converts a 16-bit packed BCD value (four decimal digits, like 0x1234) to binary (1234). */
 static inline uint16_t bcd_to_bin16(uint16_t bcd) {
-	return (uint16_t) (((bcd >> 12) & 0xF) * 1000 +
-		((bcd >> 8) & 0xF) * 100 +
-		((bcd >> 4) & 0xF) * 10 +
-		(bcd & 0xF));
+	return (uint16_t) (((bcd >> 12) & 0xF) * 1000 + ((bcd >> 8) & 0xF) * 100 + ((bcd >> 4) & 0xF) * 10 + (bcd & 0xF));
 }
 
 /* Converts a 16-bit binary value (0-9999) to packed BCD (four decimal digits). */
 static inline uint16_t bin_to_bcd16(uint16_t bin) {
-	return (uint16_t) (((bin / 1000) << 12) |
-		(((bin / 100) % 10) << 8) |
-		(((bin / 10) % 10) << 4) |
-		(bin % 10));
+	return (uint16_t) (((bin / 1000) << 12) | (((bin / 100) % 10) << 8) | (((bin / 10) % 10) << 4) | (bin % 10));
 }
 
 

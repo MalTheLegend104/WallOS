@@ -12,7 +12,7 @@ extern "C" {
 	long double floorl(long double arg);
 	double cos(double theta);
 	double sin(double theta);
-	inline int abs(int i) { return i < 0 ? -i : i; }
+	static inline int abs(int i) { return i < 0 ? -i : i; }
 
 #ifdef __cplusplus
 }

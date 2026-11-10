@@ -34,6 +34,10 @@ enum {
 	E_NOTEMPTY = 22,    // The directory is not empty.
 	E_OVERFLOW = 23,    // A value (like a file offset) does not fit in the type or exceeds file bounds.
 	E_NFILE = 24,       // The system-wide open file table is full (as opposed to E_MFILE, the per-process table).
+	E_NOTIMPL = 25,     // Syscall exists, but the specific functionality requested doesn't exist yet (mmap shared page for example)
+	E_PIPE = 26,        // Write to a pipe or socket whose read end is closed. Nobody will ever read this data.
+	E_XDEV = 27,        // The operation spans two different filesystems (like rename across mounts).
+	E_PERM = 28,        // The object itself refuses the operation, regardless of who asks (like writing a read-only file, or unlinking a mount point). Distinct from E_ACCESS, which is a per-caller permission check.
 };
 
 

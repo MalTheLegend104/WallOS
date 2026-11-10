@@ -1,3 +1,5 @@
+#include "scheduler/task.h"
+#include <drivers/serial.h>
 #include <string.h>
 
 #include <memory/kernel_alloc.h>
@@ -71,6 +73,7 @@ static cpu_t* choose_cpu(uint32_t target, cpu_t* self) {
 task_id_t task_create(const task_create_info_t* info) {
 	if (!info || !info->entry) return TASK_ID_INVALID;
 	if (info->priority != SCHED_PRIO_INHERIT && (info->priority < 0 || info->priority >= SCHED_PRIO_LEVELS)) return TASK_ID_INVALID;
+	if (!info->as && (info->fd_map_count || info->fd_mode != FD_INHERIT_CLONE)) return TASK_ID_INVALID; // fd options only make sense for user tasks
 
 	cpu_t* self = cpu_current();
 	task_t* creator = self->current;
@@ -102,7 +105,7 @@ task_id_t task_create(const task_create_info_t* info) {
 	if (aff == AFFINITY_NONE) target = CPU_ANY;
 
 	/* TCB */
-
+	t->arch.as = info->as;
 	t->id = __atomic_fetch_add(&next_task_id, 1, __ATOMIC_RELAXED);
 	t->stack_base = stack;
 	t->stack_size = ssz;
@@ -125,6 +128,15 @@ task_id_t task_create(const task_create_info_t* info) {
 	}
 
 	task_id_t id = t->id;
+
+	if (info->as) {
+		int rc = fd_table_spawn(creator ? creator->files : NULL, info->fd_mode, info->fd_map, info->fd_map_count, &t->files);
+		if (rc != 0) {
+			kfree(stack);
+			kfree(t);
+			return TASK_ID_INVALID;
+		}
+	}
 
 	/* parentage & registry */
 	uint64_t f = sched_lock_irqsave(&tree_lock);
@@ -245,10 +257,21 @@ void sched_reap_zombies(cpu_t* c) {
 		task_t* nx = t->rq_next;
 		t->rq_next = NULL;
 
+		if (t->arch.as) {
+			// we may still have the dead task's CR3 loaded
+			// we *shouldn't* because we take care to not be on the task's stack
+			// but we still want to make sure
+			vmm_switch_address_space(vmm_kernel_address_space());
+			vmm_destroy_address_space(t->arch.as);
+			t->arch.as = NULL;
+		}
+
 		if (t->owns_stack) kfree(t->stack_base);
 		t->stack_base = NULL;
 		if (t->owns_arg) kfree(t->arg); // TASK_CREATE_OWN_ARG, nothing else will ever free it
 		t->arg = NULL;
+
+		fd_task_teardown_deferred(t);
 
 		// Publish the exit status, or free outright if nobody can ever ask for it
 		uint64_t f = sched_lock_irqsave(&tree_lock);
@@ -266,24 +289,23 @@ void sched_reap_zombies(cpu_t* c) {
 	}
 }
 
-void task_exit_with(int status) {
+static WALLOS_NORETURN void task_terminate(task_exit_reason_t reason, int status) {
 	task_t* t = cpu_current()->current;
-	t->exit_reason = TASK_EXIT_NORMAL;
+
+	t->exit_reason = reason;
 	t->exit_status = status;
+
 	__atomic_fetch_or(&t->flags, TASK_F_PENDING_KILL, __ATOMIC_RELEASE);
-	// forced yield that never returns. even if it somehow does, it will just infinitely yield.
+
+	// Forced yield that never returns.
 	while (true) arch_yield();
 }
 
+void task_exit_with(int status) { task_terminate(TASK_EXIT_NORMAL, status); }
 void task_exit(void) { task_exit_with(0); }
-
-void task_fault(int code) {
-	task_t* t = cpu_current()->current;
-	t->exit_reason = TASK_EXIT_FAULT;
-	t->exit_status = code;
-	__atomic_fetch_or(&t->flags, TASK_F_PENDING_KILL, __ATOMIC_RELEASE);
-	while (true) arch_yield();
-}
+void task_fault(int code) { task_terminate(TASK_EXIT_FAULT, code); }
+void task_fail_assert(int code) { task_terminate(TASK_EXIT_ASSERT, code); }
+void task_violation(int code) { task_terminate(TASK_EXIT_ASSERT, code); }
 
 static void wait_cancel(task_t* t, void* ctx) {
 	// The waiter is dying

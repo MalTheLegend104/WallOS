@@ -641,7 +641,7 @@ address_space_t* vmm_create_address_space(void) {
 	as->pml4 = vmm_table_ptr(phys);
 
 	// The kernel half is shared
-	as->pml4[0] = vmm_kernel_pml4[0]; // Low identity map, supervisor only
+	// as->pml4[0] = vmm_kernel_pml4[0]; // Low identity map, supervisor only
 	for (int i = 256; i < TABLE_ENTRIES; i++) {
 		as->pml4[i] = vmm_kernel_pml4[i];
 	}

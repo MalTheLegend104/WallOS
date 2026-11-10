@@ -27,6 +27,8 @@ typedef struct {
 	uint32_t extent_lba; /**< LBA where the file/dir data begins. */
 	uint32_t extent_size; /**< Byte size of the extent. */
 	uint32_t offset; /**< Current byte offset within the extent. */
+	bool hidden; /**< Hidden flag from the directory record. */
+	iso9660_directory_datetime_t rec_time; /**< Recording time from the directory record. */
 } iso_fd_entry_t;
 
 /* Per-mount state.
@@ -93,6 +95,8 @@ static VFS_Status iso_open_file(void* fs_ctx, const char* path, VFS_OpenFlags fl
 	}
 
 	entry->kind = ISO_FD_FILE;
+	entry->hidden = rec.file_flags.hidden;
+	entry->rec_time = rec.recording_time;
 	entry->extent_lba = rec.location_of_extent;
 	entry->extent_size = rec.data_length;
 	entry->offset = 0;
@@ -184,9 +188,77 @@ static VFS_Status iso_seek_file(void* fs_ctx, VFS_FD fd, int64_t offset, VFS_Whe
 	if (offset < -base) return VFS_ERR_INVALID;
 	if (offset > (int64_t) UINT32_MAX - base) return VFS_ERR_OVERFLOW;
 
-	/* Seeking past EOF is allowed. iso_read_file already reports EOF in that case. */
+	/* Seeking past EOF is allowed; iso_read_file already reports EOF in that case. */
 	entry->offset = (uint32_t) (base + offset);
 	*out_pos = entry->offset;
+	return VFS_OK;
+}
+
+/* Directory-record timestamps are already local time with a separate offset
+ * Like FAT, we report the fields as is
+ */
+static void iso_time_to_wall(const iso9660_directory_datetime_t* t, wall_time_t* out) {
+	memset(out, 0, sizeof(*out));
+
+	// All-zero or an invalid month/day means "not recorded".
+	if (t->month < 1 || t->month > 12 || t->day < 1 || t->day > 31) return;
+
+	out->year = 1900 + t->years;
+	out->month = t->month;
+	out->day = t->day;
+	out->hour = t->hour;
+	out->minute = t->minute;
+	out->second = t->second;
+}
+
+static void iso_fill_stat(bool is_dir, uint32_t size, bool hidden, const iso9660_directory_datetime_t* t, VFS_FileStat* out) {
+	memset(out, 0, sizeof(*out));
+	out->is_directory = is_dir;
+	out->size = is_dir ? 0 : size;
+	out->attributes = VFS_ATTR_READONLY | (hidden ? VFS_ATTR_HIDDEN : 0);
+
+	// ISO 9660 only records one timestamp.
+	iso_time_to_wall(t, &out->modified);
+	out->created = out->modified;
+	out->accessed = out->modified;
+}
+
+static VFS_Status iso_stat_path(void* fs_ctx, const char* path, VFS_FileStat* out) {
+	iso_mount_t* m = (iso_mount_t*) fs_ctx;
+	if (!path || !out) return VFS_ERR_INVALID;
+
+	iso9660_directory_record_t rec;
+	if (!iso9660_get_file(&m->iso, path, &rec))
+		return VFS_ERR_NOENT;
+
+	iso_fill_stat(rec.file_flags.directory, rec.data_length, rec.file_flags.hidden, &rec.recording_time, out);
+
+	kfree(rec.file_id);
+	return VFS_OK;
+}
+
+static VFS_Status iso_stat_file(void* fs_ctx, VFS_FD fd, VFS_FileStat* out) {
+	iso_mount_t* m = (iso_mount_t*) fs_ctx;
+	iso_fd_entry_t* entry = _get_fd(m, fd);
+
+	if (!entry) return VFS_ERR_BADF;
+	if (!out) return VFS_ERR_INVALID;
+
+	iso_fill_stat(entry->kind == ISO_FD_DIR, entry->extent_size, entry->hidden, &entry->rec_time, out);
+	return VFS_OK;
+}
+
+static VFS_Status iso_flush_file(void* fs_ctx, VFS_FD fd) {
+	iso_mount_t* m = (iso_mount_t*) fs_ctx;
+
+	// Read-only meaning nothing can be dirty.
+	// Still validate the descriptor.
+	if (!_get_fd(m, fd)) return VFS_ERR_BADF;
+	return VFS_OK;
+}
+
+static VFS_Status iso_sync(void* fs_ctx) {
+	(void) fs_ctx; // Read-only
 	return VFS_OK;
 }
 
@@ -222,6 +294,8 @@ static VFS_Status iso_open_dir(void* fs_ctx, const char* path, VFS_FD* out_fd) {
 	}
 
 	entry->kind = ISO_FD_DIR;
+	entry->hidden = rec.file_flags.hidden;
+	entry->rec_time = rec.recording_time;
 	entry->extent_lba = rec.location_of_extent;
 	entry->extent_size = rec.data_length;
 	entry->offset = 0;
@@ -322,6 +396,11 @@ const VFS_FSOps iso9660_vfs_ops = {
 	.read_file = iso_read_file,
 	.write_file = iso_write_file,
 	.seek_file = iso_seek_file,
+	.stat_path = iso_stat_path,
+	.stat_file = iso_stat_file,
+	.flush_file = iso_flush_file,
+	.sync = iso_sync,
+	// unlink_file / rename are left NULL, read only driver
 	.make_dir = iso_make_dir,
 	.remove_dir = iso_remove_dir,
 	.open_dir = iso_open_dir,

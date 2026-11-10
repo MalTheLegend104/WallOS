@@ -65,14 +65,14 @@ static bool fsops_is_complete(const VFS_FSOps* ops) {
 
 static filesystem_status_t vfs_status_to_filesystem_status(VFS_Status status) {
 	switch (status) {
-		case VFS_OK: return FILESYSTEM_SUCCESS;
+		case VFS_OK:          return FILESYSTEM_SUCCESS;
 		case VFS_ERR_INVALID: return FILESYSTEM_INVALID_FILESYSTEM;
-		case VFS_ERR_IO: return FILESYSTEM_DEVICE_ERROR;
-		case VFS_ERR_NOMNT: return FILESYSTEM_NOT_MOUNTED;
-		case VFS_ERR_BUSY: return FILESYSTEM_MOUNTPOINT_IN_USE;
+		case VFS_ERR_IO:      return FILESYSTEM_DEVICE_ERROR;
+		case VFS_ERR_NOMNT:   return FILESYSTEM_NOT_MOUNTED;
+		case VFS_ERR_BUSY:    return FILESYSTEM_MOUNTPOINT_IN_USE;
 		case VFS_ERR_MNTFULL: return FILESYSTEM_OUT_OF_MEMORY;
 		case VFS_ERR_TOOLONG: return FILESYSTEM_NO_MOUNTPOINT;
-		default: return FILESYSTEM_UNKNOWN_ERROR;
+		default:              return FILESYSTEM_UNKNOWN_ERROR;
 	}
 }
 
@@ -137,6 +137,65 @@ static filesystem_status_t mount_core(WDM_DriveHandle drive, const char* mountpo
 // ------------------------------------------------------------------------------------------------
 // Public API
 // ------------------------------------------------------------------------------------------------
+
+bool filesystem_resolve_path(const char* cwd, const char* input_file, char* out, size_t out_size) {
+	char combined[VFS_PATH_MAX * 2];
+
+	if (input_file[0] == '/') {
+		if (strlen(input_file) >= sizeof(combined)) return false;
+		strcpy(combined, input_file);
+	} else {
+		int n = snprintf(combined, sizeof(combined), "%s%s%s", cwd, (strcmp(cwd, "/") == 0) ? "" : "/", input_file);
+		if (n < 0 || (size_t) n >= sizeof(combined)) return false;
+	}
+
+	char work[VFS_PATH_MAX * 2];
+	strncpy(work, combined, sizeof(work) - 1);
+	work[sizeof(work) - 1] = '\0';
+
+	// Manually split on '/' and resolve "." / ".." as we go.
+	// Would be a good time to have some form of strtok() but I *really* don't want to deal with that.
+	char* segments[VFS_PATH_MAX / 2];
+	int seg_count = 0;
+
+	char* p = work;
+	while (*p != '\0') {
+		while (*p == '/') p++; // skip separators
+		if (*p == '\0') break;
+
+		char* token = p;
+		while (*p != '/' && *p != '\0') p++;
+		bool at_end = (*p == '\0');
+		if (!at_end) *p++ = '\0';
+
+		if (strcmp(token, ".") == 0) {
+			// no-op
+		} else if (strcmp(token, "..") == 0) {
+			if (seg_count > 0) seg_count--;
+		} else {
+			if (seg_count >= (int) (sizeof(segments) / sizeof(segments[0]))) return false;
+			segments[seg_count++] = token;
+		}
+	}
+
+	if (seg_count == 0) {
+		if (out_size < 2) return false;
+		out[0] = '/';
+		out[1] = '\0';
+		return true;
+	}
+
+	size_t pos = 0;
+	for (int i = 0; i < seg_count; i++) {
+		size_t len = strlen(segments[i]);
+		if (pos + 1 + len >= out_size) return false; // +1 for '/', leaves room for '\0'
+		out[pos++] = '/';
+		memcpy(out + pos, segments[i], len);
+		pos += len;
+	}
+	out[pos] = '\0';
+	return true;
+}
 
 filesystem_status_t filesystem_probe(WDM_DriveHandle drive, known_fs_types_t* type) {
 	int i;
@@ -266,7 +325,7 @@ filesystem_status_t filesystem_register(known_fs_types_t type, const VFS_FSOps* 
 	if ((int) type < 0 || type >= FS_TYPE_COUNT || ops == NULL) return FILESYSTEM_INVALID_FILESYSTEM;
 
 
-	if (!fsops_is_complete(ops))  return FILESYSTEM_INVALID_FILESYSTEM;
+	if (!fsops_is_complete(ops)) return FILESYSTEM_INVALID_FILESYSTEM;
 
 
 	/* Registering over an existing entry replaces it.
@@ -289,10 +348,10 @@ typedef struct {
 } fs_name_entry_t;
 
 static const fs_name_entry_t fs_names[] = {
-	{ "fat12",   FILESYSTEM_FAT12_16 },
-	{ "fat16",   FILESYSTEM_FAT12_16 },
-	{ "fat32",   FILESYSTEM_FAT32    },
-	{ "iso9660", FILESYSTEM_ISO9660  },
+	{"fat12", FILESYSTEM_FAT12_16},
+	{"fat16", FILESYSTEM_FAT12_16},
+	{"fat32", FILESYSTEM_FAT32},
+	{"iso9660", FILESYSTEM_ISO9660},
 };
 #define FS_NAME_COUNT (sizeof(fs_names) / sizeof(fs_names[0]))
 

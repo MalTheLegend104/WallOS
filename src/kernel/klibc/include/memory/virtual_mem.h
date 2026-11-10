@@ -119,24 +119,17 @@
 /* Address space layout
  *
  * PML4 slot   Virtual range                            Use
- * 0           0x0000000000000000 - 0x0000007FFFFFFFFF  Low identity map of the kernel image + boot structures. Ring 0 only.
- *                                                      The same table is shared by every address space
- * 1-255       0x0000008000000000 - 0x00007FFFFFFFFFFF  User space. Private to each address space.
+ * 0           0x0000000000000000 - 0x000000000000FFFF  Low space reserved for kernel use only (mostly AP bringup). This lower range is left unmapped to protect against NULL derefs in user mode.
+ * 0-255       0x0000000000010000 - 0x00007FFFFFFFFFFF  User space. Private to each address space.
  * 256-257     0xFFFF800000000000 - 0xFFFF80FFFFFFFFFF  Direct map of physical RAM (phys + DIRECT_MAP_BASE). Up to 1TB.
  * 384-391     0xFFFFC00000000000 - 0xFFFFC03FFFFFFFFF  Kernel virtual arena: MMIO, framebuffers, kernel stacks, potential future vmalloc
  * 511         0xFFFFFF8000000000 - 0xFFFFFFFFFFFFFFFF  Kernel image in the top 2GB (KERNEL_VIRTUAL_BASE)
  *
  * Every kernel slot has its PDPT allocated at init, so new address spaces can copy the kernel half once.
- *
- * Note to future self:
- * To give userspace the whole lower half later, move the identity map out of slot 0 and lower USER_VIRTUAL_BASE.
- * The lower 512GB (PML4[0]) being identity mapped isn't really required.
- * The APs only need the lower MB mapped until they can copy the base kernel mapping anyway.
- * That could (and probably should) be done in a temporary address space.
- * (reading this back, what was I thinking?)
+
  */
 #define PML4_SLOT_SIZE    (1ULL << PML4_OFFSET) //< Size of a single PML4 virtual address slot
-#define USER_VIRTUAL_BASE PML4_SLOT_SIZE        //< Start of the user virtual address range
+#define USER_VIRTUAL_BASE 0x10000ULL            //< Start of the user virtual address range. The first 64KB is never mapped so NULL derefs fault.
 #define USER_VIRTUAL_END  0x0000800000000000ULL //< End of the user virtual address range (exclusive)
 #define USER_MMAP_BASE    (1ULL << 40)          //< Default starting address for mmap searches
 #define USER_STACK_TOP    0x00007FFFFFFFF000ULL //< Default top address of the user stack

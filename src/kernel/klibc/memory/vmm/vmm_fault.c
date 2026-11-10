@@ -204,6 +204,8 @@ static void describe_fault(uint64_t addr, uint64_t err, struct interrupt_regs* r
 		printf_serial("\tKernel Arena. Likely a kernel stack guard page (stack overflow), or use after unmap/free of a mapping\r\n");
 	} else if (vmm_is_direct_map_addr(addr)) {
 		printf_serial("\tdirect map address?????\r\n");
+	} else if (addr < vmm_get_mapping_end() + PAGE_2MB_SIZE) {
+		printf_serial("\tLow identity-map address. Stale physical pointer? (Use phys_to_virt())\r\n");
 	} else if (vmm_is_user_addr(addr)) {
 		printf_serial("\tUser address from kernel mode. Missing copy_from_user()/copy_to_user(), or SMAP\r\n");
 	}

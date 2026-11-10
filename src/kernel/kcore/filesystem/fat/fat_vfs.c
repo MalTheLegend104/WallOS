@@ -172,6 +172,9 @@ static VFS_Status fat32_vfs_open_file(void* fs_ctx, const char* path, VFS_OpenFl
 		return VFS_ERR_EXIST;
 	}
 
+	// The FAT read-only attribute forbids opening for write (this also covers O_TRUNC).
+	if (writable && (entry.raw.attributes & FAT_ATTR_READ_ONLY)) return VFS_ERR_PERM;
+
 	/* Determine in-memory content. */
 	uint8_t* buf = NULL;
 	uint32_t size = 0;
@@ -264,7 +267,7 @@ static VFS_Status fat32_vfs_write_file(void* fs_ctx, VFS_FD fd, const void* buf,
 	if (f->flags & VFS_O_APPEND) f->pos = f->size;
 
 	uint32_t new_end = f->pos + (uint32_t) size;
-	if (new_end < f->pos || size > UINT32_MAX) return VFS_ERR_OVERFLOW; // uint32_t wrap
+	if (new_end < f->pos || size > UINT32_MAX) return VFS_ERR_OVERFLOW; // u32 wrap
 
 	// Grow in-memory buffer if the write extends past the current size.
 	// We don't have realloc (and really realloc would just be this in wrapper)
@@ -278,8 +281,8 @@ static VFS_Status fat32_vfs_write_file(void* fs_ctx, VFS_FD fd, const void* buf,
 			kfree(f->buf);
 		}
 
-		// Zero everything past the old end
-		// If the cursor was seeked beyond EOF, this is the hole between the old size and the write position, which must read as zeros
+		// Zero everything past the old end.
+		// If the cursor was seeked beyond EOF this is the hole between the old size and the write position, which must read as zeros.
 		memset(nb + f->size, 0, new_end - f->size);
 
 		f->buf = nb;
@@ -296,6 +299,14 @@ static VFS_Status fat32_vfs_write_file(void* fs_ctx, VFS_FD fd, const void* buf,
 
 	// Update cached first_cluster in case the chain was reallocated.
 	f->entry.first_cluster = new_first_cluster;
+
+	// Stamp the write time and access date. If the wall clock is unusable, keep the old stamps.
+	uint16_t now_date, now_time;
+	if (fat_now_dos(&now_date, &now_time)) {
+		f->entry.raw.write_date = now_date;
+		f->entry.raw.write_time = now_time;
+		f->entry.raw.last_access_date = now_date;
+	}
 
 	// Patch the directory entry's size (and first_cluster) in place.
 	uint8_t raw32[32];
@@ -333,6 +344,335 @@ static VFS_Status fat32_vfs_seek_file(void* fs_ctx, VFS_FD fd, int64_t offset, V
 
 	f->pos = (uint32_t) (base + offset);
 	*out_pos = f->pos;
+	return VFS_OK;
+}
+
+static VFS_Status drive_flush(WDM_DriveHandle drive) {
+	WDM_Status s = WDM_Flush(drive);
+	return (s == WDM_OK || s == WDM_ERR_UNSUPPORTED) ? VFS_OK : VFS_ERR_IO;
+}
+
+/** Resolve a relative path to a file *or* a directory. */
+static VFS_Status lookup_any(vfs_fat32_ctx_t* ctx, const char* rel, fat_resolved_dirent_t* out) {
+	fat_lookup_status_t ls = fat32_find_file(ctx->drive, &ctx->ebr, rel, out);
+
+	if (ls == FAT_LOOKUP_WRONG_TYPE) {
+		// Either the target is a directory, or we tried to descend through a file.
+		ls = fat32_find_directory(ctx->drive, &ctx->ebr, rel, out);
+		if (ls == FAT_LOOKUP_WRONG_TYPE) return VFS_ERR_NOTDIR;
+	}
+
+	return map_lookup(ls);
+}
+
+/** Cluster of the directory that contains `rel`. Unlike parent_cluster_of this reports *why* it failed. */
+static VFS_Status resolve_parent(vfs_fat32_ctx_t* ctx, const char* rel, uint32_t* out_cluster) {
+	const char* last_sep = strrchr(rel, '/');
+
+	if (!last_sep) {
+		*out_cluster = ctx->ebr.root_cluster_number;
+		return VFS_OK;
+	}
+
+	size_t parent_len = (size_t) (last_sep - rel);
+	if (parent_len == 0) return VFS_ERR_INVALID; // "//name"
+	char parent_path[VFS_PATH_MAX];
+	if (parent_len >= sizeof(parent_path)) return VFS_ERR_TOOLONG;
+	memcpy(parent_path, rel, parent_len);
+	parent_path[parent_len] = '\0';
+
+	fat_resolved_dirent_t dir;
+	fat_lookup_status_t ls = fat32_find_directory(ctx->drive, &ctx->ebr, parent_path, &dir);
+	if (ls == FAT_LOOKUP_WRONG_TYPE) return VFS_ERR_NOTDIR;
+	if (ls != FAT_LOOKUP_OK) return map_lookup(ls);
+
+	*out_cluster = dir.first_cluster;
+	return VFS_OK;
+}
+
+/** True if any open file refers to the directory entry (parent, raw 11-byte name). */
+static bool file_is_open(vfs_fat32_ctx_t* ctx, uint32_t parent_cluster, const uint8_t* raw11) {
+	for (int i = 0; i < VFS_FAT32_OPEN_MAX; i++) {
+		const vfs_fat32_file_t* f = &ctx->files[i];
+		if (f->used && f->parent_cluster == parent_cluster && memcmp(f->entry.raw.name, raw11, 11) == 0) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static VFS_Status dir_is_empty(vfs_fat32_ctx_t* ctx, uint32_t cluster, bool* out_empty) {
+	fat_dirent_list_t listing;
+	fat_dirent_list_init(&listing);
+
+	if (!fat32_list_directory(ctx->drive, &ctx->ebr, cluster, &listing)) {
+		fat_dirent_list_free(&listing);
+		return VFS_ERR_IO;
+	}
+
+	*out_empty = true;
+	for (size_t i = 0; i < listing.count; i++) {
+		if (!fat_is_dot_entry(&listing.entries[i])) {
+			*out_empty = false;
+			break;
+		}
+	}
+
+	fat_dirent_list_free(&listing);
+	return VFS_OK;
+}
+
+/** Reads the ".." entry out of a (non-root) directory's own cluster chain. */
+static VFS_Status read_dotdot(vfs_fat32_ctx_t* ctx, uint32_t dir_cluster, fat_resolved_dirent_t* out) {
+	fat_dirent_list_t listing;
+	fat_dirent_list_init(&listing);
+
+	if (!fat32_list_directory(ctx->drive, &ctx->ebr, dir_cluster, &listing)) {
+		fat_dirent_list_free(&listing);
+		return VFS_ERR_IO;
+	}
+
+	VFS_Status st = VFS_ERR_IO; // A directory with no ".." is corrupt
+	for (size_t i = 0; i < listing.count; i++) {
+		const uint8_t* n = listing.entries[i].raw.name;
+		if (n[0] == '.' && n[1] == '.' && n[2] == ' ') {
+			*out = listing.entries[i];
+			st = VFS_OK;
+			break;
+		}
+	}
+
+	fat_dirent_list_free(&listing);
+	return st;
+}
+
+/** Parent of a (non-root) directory, via its ".." entry. ".." stores 0 when the parent is the root. */
+static VFS_Status dir_parent_cluster(vfs_fat32_ctx_t* ctx, uint32_t dir_cluster, uint32_t* out_parent) {
+	fat_resolved_dirent_t dd;
+	VFS_Status st = read_dotdot(ctx, dir_cluster, &dd);
+	if (st != VFS_OK) return st;
+
+	*out_parent = (dd.first_cluster < 2) ? ctx->ebr.root_cluster_number : dd.first_cluster;
+	return VFS_OK;
+}
+
+static VFS_Status fat32_vfs_stat_path(void* fs_ctx, const char* path, VFS_FileStat* out) {
+	if (!fs_ctx || !path || !out) return VFS_ERR_INVALID;
+	vfs_fat32_ctx_t* ctx = (vfs_fat32_ctx_t*) fs_ctx;
+	const char* rel = strip_slash(path);
+
+	if (rel[0] == '\0') {
+		fat_root_stat(out);
+		return VFS_OK;
+	}
+
+	fat_resolved_dirent_t entry;
+	VFS_Status st = lookup_any(ctx, rel, &entry);
+	if (st != VFS_OK) return st;
+
+	fat_entry_to_stat(&entry.raw, out);
+	return VFS_OK;
+}
+
+static VFS_Status fat32_vfs_stat_file(void* fs_ctx, VFS_FD fd, VFS_FileStat* out) {
+	if (!fs_ctx || !out) return VFS_ERR_INVALID;
+	vfs_fat32_ctx_t* ctx = (vfs_fat32_ctx_t*) fs_ctx;
+
+	if (fd >= VFS_FAT32_OPEN_MAX && fd < 2 * VFS_FAT32_OPEN_MAX) {
+		const vfs_fat32_dir_t* d = &ctx->dirs[fd - VFS_FAT32_OPEN_MAX];
+		if (!d->used) return VFS_ERR_BADF;
+
+		if (d->is_root) fat_root_stat(out);
+		else fat_entry_to_stat(&d->entry.raw, out);
+		return VFS_OK;
+	}
+
+	if (fd < 0 || fd >= VFS_FAT32_OPEN_MAX) return VFS_ERR_BADF;
+	const vfs_fat32_file_t* f = &ctx->files[fd];
+	if (!f->used) return VFS_ERR_BADF;
+
+	fat_entry_to_stat(&f->entry.raw, out);
+	out->size = f->size; // The in-memory size is authoritative while open
+	return VFS_OK;
+}
+
+static VFS_Status fat32_vfs_flush_file(void* fs_ctx, VFS_FD fd) {
+	if (!fs_ctx) return VFS_ERR_INVALID;
+	vfs_fat32_ctx_t* ctx = (vfs_fat32_ctx_t*) fs_ctx;
+
+	// File and directory fds are both valid here.
+	if (fd >= VFS_FAT32_OPEN_MAX && fd < 2 * VFS_FAT32_OPEN_MAX) {
+		if (!ctx->dirs[fd - VFS_FAT32_OPEN_MAX].used) return VFS_ERR_BADF;
+	} else {
+		if (fd < 0 || fd >= VFS_FAT32_OPEN_MAX) return VFS_ERR_BADF;
+		if (!ctx->files[fd].used) return VFS_ERR_BADF;
+	}
+
+	// Every write is already pushed to the device (write-through), so this only has to drain the device's own cache.
+	return drive_flush(ctx->drive);
+}
+
+static VFS_Status fat32_vfs_sync(void* fs_ctx) {
+	if (!fs_ctx) return VFS_ERR_INVALID;
+	vfs_fat32_ctx_t* ctx = (vfs_fat32_ctx_t*) fs_ctx;
+	return drive_flush(ctx->drive);
+}
+
+static VFS_Status fat32_vfs_unlink_file(void* fs_ctx, const char* path) {
+	if (!fs_ctx || !path) return VFS_ERR_INVALID;
+	vfs_fat32_ctx_t* ctx = (vfs_fat32_ctx_t*) fs_ctx;
+	const char* rel = strip_slash(path);
+	if (rel[0] == '\0') return VFS_ERR_ISDIR; // mount root
+
+	fat_resolved_dirent_t entry;
+	VFS_Status st = lookup_any(ctx, rel, &entry);
+	if (st != VFS_OK) return st;
+
+	if (entry.raw.attributes & FAT_ATTR_DIRECTORY) return VFS_ERR_ISDIR;
+	if (entry.raw.attributes & FAT_ATTR_READ_ONLY) return VFS_ERR_PERM;
+
+	uint32_t par_cluster;
+	st = resolve_parent(ctx, rel, &par_cluster);
+	if (st != VFS_OK) return st;
+
+	if (file_is_open(ctx, par_cluster, entry.raw.name)) return VFS_ERR_BUSY;
+
+	fat32_fsinfo_t* fsinfo = ctx->fsinfo_valid ? &ctx->fsinfo : NULL;
+
+	// Unlink first, then free.
+	// If we die in between, we leak clusters rather than leave a live entry pointing at free space.
+	if (!fat32_unlink_entry(ctx->drive, &ctx->ebr, par_cluster, entry.raw.name)) return VFS_ERR_IO;
+	if (!fat32_free_cluster_chain(ctx->drive, &ctx->ebr, fsinfo, entry.first_cluster)) return VFS_ERR_IO;
+
+	return VFS_OK;
+}
+
+static VFS_Status fat32_vfs_rename(void* fs_ctx, const char* old_path, const char* new_path) {
+	if (!fs_ctx || !old_path || !new_path) return VFS_ERR_INVALID;
+	vfs_fat32_ctx_t* ctx = (vfs_fat32_ctx_t*) fs_ctx;
+	const char* old_rel = strip_slash(old_path);
+	const char* new_rel = strip_slash(new_path);
+
+	// The mount root can be neither moved nor replaced.
+	if (old_rel[0] == '\0' || new_rel[0] == '\0') return VFS_ERR_BUSY;
+
+	const char* old_leaf = strrchr(old_rel, '/');
+	old_leaf = old_leaf ? old_leaf + 1 : old_rel;
+	const char* new_name = strrchr(new_rel, '/');
+	new_name = new_name ? new_name + 1 : new_rel;
+
+	size_t nlen = strlen(new_name);
+	if (nlen == 0 || strcmp(new_name, ".") == 0 || strcmp(new_name, "..") == 0) return VFS_ERR_INVALID;
+	if (strcmp(old_leaf, ".") == 0 || strcmp(old_leaf, "..") == 0 || old_leaf[0] == '\0') return VFS_ERR_INVALID;
+	if (nlen > FAT_LFN_MAX_NAME_CHARS) return VFS_ERR_TOOLONG;
+
+	const uint32_t root = ctx->ebr.root_cluster_number;
+
+	fat_resolved_dirent_t old_e;
+	VFS_Status st = lookup_any(ctx, old_rel, &old_e);
+	if (st != VFS_OK) return st;
+	bool old_is_dir = (old_e.raw.attributes & FAT_ATTR_DIRECTORY) != 0;
+
+	uint32_t old_parent, new_parent;
+	st = resolve_parent(ctx, old_rel, &old_parent);
+	if (st != VFS_OK) return st;
+	st = resolve_parent(ctx, new_rel, &new_parent);
+	if (st != VFS_OK) return st;
+
+	if (!old_is_dir && file_is_open(ctx, old_parent, old_e.raw.name)) return VFS_ERR_BUSY;
+
+	fat_resolved_dirent_t new_e;
+	bool target_exists = false;
+	st = lookup_any(ctx, new_rel, &new_e);
+	if (st == VFS_OK) target_exists = true;
+	else if (st != VFS_ERR_NOENT) return st;
+
+	// FAT names are case-insensitive, so "foo" -> "FOO" finds the source itself as the "target".
+	bool same_entry = false;
+	if (target_exists && new_parent == old_parent && memcmp(new_e.raw.name, old_e.raw.name, 11) == 0) {
+		same_entry = true;
+		const char* old_display = (old_e.long_name[0] != '\0') ? old_e.long_name : old_e.short_name;
+		if (strcmp(old_display, new_name) == 0) return VFS_OK; // renaming onto itself: nothing to do
+	}
+
+	if (target_exists && !same_entry) {
+		bool new_is_dir = (new_e.raw.attributes & FAT_ATTR_DIRECTORY) != 0;
+
+		if (old_is_dir && !new_is_dir) return VFS_ERR_NOTDIR;
+		if (!old_is_dir && new_is_dir) return VFS_ERR_ISDIR;
+		if (new_e.raw.attributes & FAT_ATTR_READ_ONLY) return VFS_ERR_PERM;
+
+		if (new_is_dir) {
+			bool empty = false;
+			st = dir_is_empty(ctx, new_e.first_cluster, &empty);
+			if (st != VFS_OK) return st;
+			if (!empty) return VFS_ERR_NOTEMPTY;
+		} else if (file_is_open(ctx, new_parent, new_e.raw.name)) {
+			return VFS_ERR_BUSY;
+		}
+	}
+
+	// A directory may not be moved into itself or a descendant
+	if (old_is_dir) {
+		uint32_t c = new_parent;
+		for (int depth = 0; c != root && depth < 4096; depth++) {
+			if (c == old_e.first_cluster) return VFS_ERR_INVALID;
+
+			uint32_t up;
+			st = dir_parent_cluster(ctx, c, &up);
+			if (st != VFS_OK) return st;
+			c = up;
+		}
+	}
+
+	// Commit
+	fat32_fsinfo_t* fsinfo = ctx->fsinfo_valid ? &ctx->fsinfo : NULL;
+
+	// The replaced target has to go first, otherwise the new name would collide with it.
+	if (target_exists && !same_entry) {
+		if (!fat32_unlink_entry(ctx->drive, &ctx->ebr, new_parent, new_e.raw.name)) return VFS_ERR_IO;
+		if (!fat32_free_cluster_chain(ctx->drive, &ctx->ebr, fsinfo, new_e.first_cluster)) return VFS_ERR_IO;
+	}
+
+	// Case-only rename
+	// the old short entry would collide with the new one, so it goes first
+	if (same_entry) {
+		if (!fat32_unlink_entry(ctx->drive, &ctx->ebr, old_parent, old_e.raw.name)) return VFS_ERR_IO;
+	}
+
+	fat_resolved_dirent_t added;
+	if (!fat32_add_dirent_chain_preserve(ctx->drive, &ctx->ebr, fsinfo, new_parent, new_name, &old_e, &added)) {
+		if (same_entry) {
+			// Best-effort: put the original entry back so the file does not vanish.
+			const char* old_display = (old_e.long_name[0] != '\0') ? old_e.long_name : old_e.short_name;
+			fat32_add_dirent_chain_preserve(ctx->drive, &ctx->ebr, fsinfo, old_parent, old_display, &old_e, &added);
+		}
+		return VFS_ERR_IO;
+	}
+
+	// A directory that changes parent must have its ".." entry repointed (0 means "root").
+	if (old_is_dir && old_parent != new_parent) {
+		fat_resolved_dirent_t dd;
+		bool ok = (read_dotdot(ctx, old_e.first_cluster, &dd) == VFS_OK);
+
+		if (ok) {
+			uint8_t raw32[32];
+			dd.first_cluster = (new_parent == root) ? 0 : new_parent;
+			pack_updated_dirent(&dd, 0, raw32);
+			ok = fat32_patch_dirent(ctx->drive, &ctx->ebr, old_e.first_cluster, dd.raw.name, raw32);
+		}
+
+		if (!ok) {
+			// Roll back so the directory is not reachable under two names with a wrong "..".
+			fat32_unlink_entry(ctx->drive, &ctx->ebr, new_parent, added.raw.name);
+			return VFS_ERR_IO;
+		}
+	}
+
+	if (!same_entry) {
+		if (!fat32_unlink_entry(ctx->drive, &ctx->ebr, old_parent, old_e.raw.name)) return VFS_ERR_IO;
+	}
+
 	return VFS_OK;
 }
 
@@ -416,13 +756,16 @@ static VFS_Status fat32_vfs_open_dir(void* fs_ctx, const char* path, VFS_FD* out
 	const char* rel = strip_slash(path);
 
 	uint32_t dir_cluster = ctx->ebr.root_cluster_number;
+	fat_resolved_dirent_t entry;
+	memset(&entry, 0, sizeof(entry));
+	bool is_root = true;
 
 	if (rel[0] != '\0') {
-		fat_resolved_dirent_t entry;
 		fat_lookup_status_t ls = fat32_find_directory(ctx->drive, &ctx->ebr, rel, &entry);
 		if (ls == FAT_LOOKUP_WRONG_TYPE) return VFS_ERR_NOTDIR;
 		if (ls != FAT_LOOKUP_OK) return map_lookup(ls);
 		dir_cluster = entry.first_cluster;
+		is_root = false;
 	}
 
 	int di = alloc_dir_slot(ctx);
@@ -437,6 +780,8 @@ static VFS_Status fat32_vfs_open_dir(void* fs_ctx, const char* path, VFS_FD* out
 	}
 
 	d->index = 0;
+	d->entry = entry;
+	d->is_root = is_root;
 	d->used = true;
 	*out_fd = (VFS_FD) (VFS_FAT32_OPEN_MAX + di);
 	return VFS_OK;
@@ -503,6 +848,12 @@ const VFS_FSOps vfs_fat32_ops = {
 	.read_file = fat32_vfs_read_file,
 	.write_file = fat32_vfs_write_file,
 	.seek_file = fat32_vfs_seek_file,
+	.stat_path = fat32_vfs_stat_path,
+	.stat_file = fat32_vfs_stat_file,
+	.flush_file = fat32_vfs_flush_file,
+	.sync = fat32_vfs_sync,
+	.unlink_file = fat32_vfs_unlink_file,
+	.rename = fat32_vfs_rename,
 	.make_dir = fat32_vfs_make_dir,
 	.remove_dir = fat32_vfs_remove_dir,
 	.open_dir = fat32_vfs_open_dir,

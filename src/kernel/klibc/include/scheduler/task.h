@@ -5,6 +5,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <filesystem/fd_tables.h>
+
 #if defined(__x86_64__)
 #include <x86_64/arch_task.h>
 #endif
@@ -22,12 +24,16 @@ extern "C" {
 
 	typedef void (*task_entry_t)(void* arg);
 
+#define TASK_ASSERT_NESTED_SYSCALL 1 //< Assert fail condition was because we called a syscall from a syscall
+
 	/* How a task ended */
 	typedef enum {
-		TASK_EXIT_NONE = 0, //< still alive
-		TASK_EXIT_NORMAL,   //< returned from its entry or called task_exit_with(status)
-		TASK_EXIT_KILLED,   //< task_kill(), or its parent died (cascade)
-		TASK_EXIT_FAULT,    //< killed by the kernel for a fault. status = arch fault code
+		TASK_EXIT_NONE = 0,  //< still alive
+		TASK_EXIT_NORMAL,    //< returned from its entry or called task_exit_with(status)
+		TASK_EXIT_KILLED,    //< task_kill(), or its parent died (cascade)
+		TASK_EXIT_FAULT,     //< killed by the kernel for a fault. status = arch fault code
+		TASK_EXIT_VIOLATION, //< killed by the kernel for some reason that isn't a fault
+		TASK_EXIT_ASSERT,    //< killed by the kernel for failing an assert (different that violation)
 	} task_exit_reason_t;
 
 	typedef struct task_exit_info {
@@ -81,13 +87,17 @@ extern "C" {
 		const char* name;
 		task_entry_t entry;
 		void* arg;
-		int priority;        /* SCHED_PRIO_INHERIT or 0..9                        */
-		int affinity;        /* AFFINITY_INHERIT or affinity_t                    */
-		uint32_t cpu;        /* affinity target, CPU_ANY = creator's / inherited  */
-		uint32_t flags;      /* TASK_CREATE_*                                     */
-		uint32_t kflags;     /* KTASK_* (kernel tasks only)                       */
-		uint32_t kquanta;    /* kernel tasks: quanta count, 1..64 (0 = 1)         */
-		size_t stack_size;   /* 0 = SCHED_DEFAULT_STACK                           */
+		int priority;           /* SCHED_PRIO_INHERIT or 0..9                               */
+		int affinity;           /* AFFINITY_INHERIT or affinity_t                           */
+		uint32_t cpu;           /* affinity target, CPU_ANY = creator's / inherited         */
+		uint32_t flags;         /* TASK_CREATE_*                                            */
+		uint32_t kflags;        /* KTASK_* (kernel tasks only)                              */
+		uint32_t kquanta;       /* kernel tasks: quanta count, 1..64 (0 = 1)                */
+		size_t stack_size;      /* 0 = SCHED_DEFAULT_STACK                                  */
+		address_space_t* as;    /* Address space to load the program with. NULL = kernel as */
+		fd_inherit_t fd_mode;   /* 0 = FD_INHERIT_CLONE                                     */
+		const fd_map_t* fd_map; /* Redirections (stdio, pipes). Only has to live until task_create returns. */
+		size_t fd_map_count;
 	} task_create_info_t;
 
 	/* Starting point for task_create().
@@ -149,6 +159,10 @@ extern "C" {
 		task_t* waiter; //< The parent blocked in task_wait() on this task. (tree lock)
 
 		char name[24]; //< Debug name, truncated to fit and always NUL terminated
+
+		fd_table_t* files; //< NULL for kernel tasks. Owned reference, may be shared with sibling threads.
+		file_t* pinned_file; //< File reference held by an active syscall. Dropped at destruction.
+		void* io_buf; //< Syscalls use this, freed by fd_task_teardown and fd_task_teardown_deferred. See sys_open/close/etc for usage.
 
 		// I assume I will need this on all platforms, if not an empty struct should get compiled out.
 		// I will make sure the arch_task struct is in the porting doc eventually.

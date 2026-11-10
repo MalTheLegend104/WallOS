@@ -251,36 +251,38 @@ WALLOS_INTERRUPT_HANDLER void nmi_handler(struct interrupt_regs* regs) {
 }
 
 WALLOS_INTERRUPT_HANDLER void general_protection_fault_handler(struct interrupt_regs* regs) {
-	if (interrupt_from_user(regs)) task_fault((int) ((regs->vector & 0xFF) | ((regs->error_code & 0xFFFF) << 8)));
-
 	uword_t error_code = regs->error_code;
 	uint16_t selector = error_code & 0xFFF8;
 	uint8_t ti = (error_code >> 1) & 0x3;
 	uint8_t ext = (error_code >> 2) & 0x1;
 	uint16_t index = error_code >> 3;
 
-	printf("\n=== GENERAL PROTECTION FAULT ===\n");
-	printf("Error code: %llu\n", error_code);
-	printf("  Selector: %u\n", selector);
-	printf("  Selector index: %u\n", index);
+	printf_serial("\n=== GENERAL PROTECTION FAULT ===\n");
+	printf_serial("Error code: %llu\n", error_code);
+	printf_serial("  Selector: %u\n", selector);
+	printf_serial("  Selector index: %u\n", index);
 	switch (ti) {
-		case 0:  printf("  Table: GDT\n"); break;
-		case 1:  printf("  Table: IDT\n"); break;
-		case 2:  printf("  Table: LDT\n"); break;
-		default: printf("  Table: IDT\n"); break;
+		case 0:  printf_serial("  Table: GDT\n"); break;
+		case 1:  printf_serial("  Table: IDT\n"); break;
+		case 2:  printf_serial("  Table: LDT\n"); break;
+		default: printf_serial("  Table: IDT\n"); break;
 	}
-	printf("  External: %s\n", ext ? "yes" : "no");
+	printf_serial("  External: %s\n", ext ? "yes" : "no");
 
-	printf("\nCPU state:\n");
-	printf("  RIP:    %p\n", (void*) regs->rip);
-	printf("  CS:     0x%llx\n", regs->cs);
-	printf("  RFLAGS: 0x%llx\n", regs->rflags);
-	printf("  RSP:    %p\n", (void*) regs->rsp);
-	printf("  SS:     0x%llx\n", regs->ss);
+	printf_serial("\nCPU state:\n");
+	printf_serial("  RIP:    %p\n", (void*) regs->rip);
+	printf_serial("  CS:     0x%llx\n", regs->cs);
+	printf_serial("  RFLAGS: 0x%llx\n", regs->rflags);
+	printf_serial("  RSP:    %p\n", (void*) regs->rsp);
+	printf_serial("  SS:     0x%llx\n", regs->ss);
+
+	dump_regs(regs);
+
+	if (interrupt_from_user(regs)) task_fault((int) ((regs->vector & 0xFF) | ((regs->error_code & 0xFFFF) << 8)));
 
 	// The faulting instruction. We only get here from ring 0, so RIP is kernel memory we can read.
 	const uint8_t* ip = (const uint8_t*) regs->rip;
-	printf("  Bytes:  %02x %02x %02x %02x %02x %02x %02x %02x\n", ip[0], ip[1], ip[2], ip[3], ip[4], ip[5], ip[6], ip[7]);
+	printf_serial("  Bytes:  %02x %02x %02x %02x %02x %02x %02x %02x\n", ip[0], ip[1], ip[2], ip[3], ip[4], ip[5], ip[6], ip[7]);
 
 	uint64_t cr0, cr2, cr3, cr4;
 	asm volatile("mov %%cr0, %0" : "=r"(cr0));
@@ -288,13 +290,12 @@ WALLOS_INTERRUPT_HANDLER void general_protection_fault_handler(struct interrupt_
 	asm volatile("mov %%cr3, %0" : "=r"(cr3));
 	asm volatile("mov %%cr4, %0" : "=r"(cr4));
 
-	printf("\nControl registers:\n");
-	printf("  CR0: 0x%llx\n", cr0);
-	printf("  CR2: 0x%llx\n", cr2);
-	printf("  CR3: 0x%llx\n", cr3);
-	printf("  CR4: 0x%llx\n", cr4);
+	printf_serial("\nControl registers:\n");
+	printf_serial("  CR0: 0x%llx\n", cr0);
+	printf_serial("  CR2: 0x%llx\n", cr2);
+	printf_serial("  CR3: 0x%llx\n", cr3);
+	printf_serial("  CR4: 0x%llx\n", cr4);
 
-	dump_regs(regs);
 
 	WALLOS_CLI();
 	while (true) {

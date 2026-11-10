@@ -1,4 +1,4 @@
-ARGS ?= -vga std -m 5G -M hpet=on -machine q35 -cpu max -smp 4 -serial stdio
+ARGS ?= -vga std -m 5G -M hpet=on -machine q35 -cpu max -smp 5 -serial stdio
 
 # This adds one of each type of USB host controllers
 # OHCI, UHCI, EHCI, and XHCI

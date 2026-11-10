@@ -41,9 +41,6 @@
 #include <filesystem/filesystems.h>
 
 
-// #include <ff.h>
-
-
 /* Okay, this is where the fun begins. Literally and figuratively.
  * We mark these extern c because we need to call it from asm,
  * because asm can't see c++ functions. Cool, no big deal.
@@ -236,8 +233,10 @@ extern "C" {
 	extern const ws_command_argument_t cpu_info_args[];
 	extern const size_t cpu_info_args_count;
 
-	extern const ws_command_argument_t serial_cli_args[];
-	extern const size_t serial_cli_args_count;
+	// extern const ws_command_argument_t serial_cli_args[];
+	// extern const size_t serial_cli_args_count;
+
+	extern const ws_command_t serial_command;
 
 	extern const ws_command_argument_t device_cmd_args[];
 	extern const size_t device_cmd_args_count;
@@ -257,7 +256,12 @@ extern "C" {
 	extern const size_t vmm_test_args_count;
 	extern int vmm_test(int argc, char** argv);
 
+	extern const ws_command_argument_t proc_cli_args[];
+	extern const size_t proc_cli_args_count;
+	int proc(int argc, char** argv);
+
 	void system_poll_start(void);
+	void elf_cli_register(void);
 }
 
 void setup_commands() {
@@ -286,11 +290,6 @@ void setup_commands() {
 	bootdev_ws_command.command_name = "bootdev";
 	ws_registerCommand(bootdev_ws_command);
 
-	ws_command_t serial_command = {};
-	serial_command.main_func = serial_cli_cmd;
-	serial_command.command_name = "serial";
-	serial_command.arguments = serial_cli_args;
-	serial_command.arguments_count = serial_cli_args_count;
 	ws_registerCommand(serial_command);
 
 	ws_command_t vmm_command = {};
@@ -316,12 +315,12 @@ void setup_commands() {
 	cpu_command.arguments_count = cpu_info_args_count;
 	ws_registerCommand(cpu_command);
 
-	// ws_command_t sched_test_command = {};
-	// sched_test_command.main_func = sched_test;
-	// sched_test_command.command_name = "sched";
-	// sched_test_command.arguments = sched_test_args;
-	// sched_test_command.arguments_count = sched_test_args_count;
-	// ws_registerCommand(sched_test_command);
+	ws_command_t sched_test_command = {};
+	sched_test_command.main_func = sched_test;
+	sched_test_command.command_name = "sched";
+	sched_test_command.arguments = sched_test_args;
+	sched_test_command.arguments_count = sched_test_args_count;
+	ws_registerCommand(sched_test_command);
 
 	// ws_command_t vmm_test_command = {};
 	// vmm_test_command.main_func = vmm_test;
@@ -337,7 +336,15 @@ void setup_commands() {
 	driver_command.arguments_count = driver_cli_args_count;
 	ws_registerCommand(driver_command);
 
+	ws_command_t proc_cmd = {};
+	proc_cmd.main_func = proc;
+	proc_cmd.command_name = "proc";
+	proc_cmd.arguments = proc_cli_args;
+	proc_cmd.arguments_count = proc_cli_args_count;
+	ws_registerCommand(proc_cmd);
+
 	ws_registerCommand(kilo_cmd);
+	elf_cli_register();
 }
 
 void kernel_main(unsigned int magic, multiboot_info* mbt_info) {

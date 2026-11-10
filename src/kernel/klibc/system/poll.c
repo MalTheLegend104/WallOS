@@ -7,6 +7,7 @@
 
 #include <acpi/acpi_api.h>
 #include <drivers/usb/class/hid/hid_common.h>
+#include <filesystem/file.h>
 
 #define SYSTEM_POLL_INTERVAL_US 2000ull /* upper bound on polling latency */
 #define SYSTEM_POLL_PRIORITY    1
@@ -19,6 +20,7 @@ static timer_callback_t poll_timer;
 static void system_poll_raw() {
 	hid_keyboard_poll_all();
 	acpi_poll_events();
+	file_reap_deferred();
 }
 
 void system_poll_once(void) {

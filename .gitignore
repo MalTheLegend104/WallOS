@@ -24,8 +24,15 @@ disk.img
 fat32_2.img
 targets/x86_64/iso/boot/initrd.img
 
+src/initrd/output/
+config/make/config.mk
+
 # This is a very crude test suite I wrote
 # I don't really want it committed, it shouldn't be part of the kernel
 src/kernel/klibc/scheduler/scheduler_test.c
-config/make/config.mk
 src/kernel/klibc/memory/vmm/test/
+
+src/initrd/output/
+
+src/initrd/files/root/a.out
+src/initrd/files/root/a2.out

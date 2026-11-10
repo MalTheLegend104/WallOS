@@ -200,6 +200,81 @@ static VFS_Status fat1216_vfs_seek_file(void* fs_ctx, VFS_FD fd, int64_t offset,
 	return VFS_OK;
 }
 
+/** Resolve a relative path to a file *or* a directory. */
+static VFS_Status lookup_any(vfs_fat1216_ctx_t* ctx, const char* rel, fat_resolved_dirent_t* out) {
+	fat_lookup_status_t ls = fat1216_find_file(ctx->drive, &ctx->ebr, ctx->type, rel, out);
+
+	if (ls == FAT_LOOKUP_WRONG_TYPE) {
+		// Either the target is a directory, or we tried to descend through a file.
+		ls = fat1216_find_directory(ctx->drive, &ctx->ebr, ctx->type, rel, out);
+		if (ls == FAT_LOOKUP_WRONG_TYPE) return VFS_ERR_NOTDIR;
+	}
+
+	return map_lookup(ls);
+}
+
+static VFS_Status fat1216_vfs_stat_path(void* fs_ctx, const char* path, VFS_FileStat* out) {
+	if (!fs_ctx || !path || !out) return VFS_ERR_INVALID;
+	vfs_fat1216_ctx_t* ctx = (vfs_fat1216_ctx_t*) fs_ctx;
+	const char* rel = strip_slash(path);
+
+	if (rel[0] == '\0') {
+		fat_root_stat(out);
+		return VFS_OK;
+	}
+
+	fat_resolved_dirent_t entry;
+	VFS_Status st = lookup_any(ctx, rel, &entry);
+	if (st != VFS_OK) return st;
+
+	fat_entry_to_stat(&entry.raw, out);
+	return VFS_OK;
+}
+
+static VFS_Status fat1216_vfs_stat_file(void* fs_ctx, VFS_FD fd, VFS_FileStat* out) {
+	if (!fs_ctx || !out) return VFS_ERR_INVALID;
+	vfs_fat1216_ctx_t* ctx = (vfs_fat1216_ctx_t*) fs_ctx;
+
+	if (fd >= VFS_FAT1216_OPEN_MAX && fd < 2 * VFS_FAT1216_OPEN_MAX) {
+		const vfs_fat1216_dir_t* d = &ctx->dirs[fd - VFS_FAT1216_OPEN_MAX];
+		if (!d->used) return VFS_ERR_BADF;
+
+		if (d->is_root) fat_root_stat(out);
+		else fat_entry_to_stat(&d->entry.raw, out);
+		return VFS_OK;
+	}
+
+	if (fd < 0 || fd >= VFS_FAT1216_OPEN_MAX) return VFS_ERR_BADF;
+	const vfs_fat1216_file_t* f = &ctx->files[fd];
+	if (!f->used) return VFS_ERR_BADF;
+
+	fat_entry_to_stat(&f->entry.raw, out);
+	out->size = f->size;
+	return VFS_OK;
+}
+
+static VFS_Status fat1216_vfs_flush_file(void* fs_ctx, VFS_FD fd) {
+	if (!fs_ctx) return VFS_ERR_INVALID;
+	vfs_fat1216_ctx_t* ctx = (vfs_fat1216_ctx_t*) fs_ctx;
+
+	if (fd >= VFS_FAT1216_OPEN_MAX && fd < 2 * VFS_FAT1216_OPEN_MAX) {
+		if (!ctx->dirs[fd - VFS_FAT1216_OPEN_MAX].used) return VFS_ERR_BADF;
+	} else {
+		if (fd < 0 || fd >= VFS_FAT1216_OPEN_MAX) return VFS_ERR_BADF;
+		if (!ctx->files[fd].used) return VFS_ERR_BADF;
+	}
+
+	// Read-only driver
+	return VFS_OK;
+}
+
+static VFS_Status fat1216_vfs_sync(void* fs_ctx) {
+	if (!fs_ctx) return VFS_ERR_INVALID;
+
+	// Read-only driver
+	return VFS_OK;
+}
+
 static VFS_Status fat1216_vfs_make_dir(void* fs_ctx, const char* path) {
 	(void) path;
 	if (!fs_ctx) return VFS_ERR_INVALID;
@@ -222,13 +297,16 @@ static VFS_Status fat1216_vfs_open_dir(void* fs_ctx, const char* path, VFS_FD* o
 	const char* rel = strip_slash(path);
 
 	uint32_t dir_cluster = 0; // 0 == root
+	fat_resolved_dirent_t entry;
+	memset(&entry, 0, sizeof(entry));
+	bool is_root = true;
 
 	if (rel[0] != '\0') {
-		fat_resolved_dirent_t entry;
 		fat_lookup_status_t ls = fat1216_find_directory(ctx->drive, &ctx->ebr, ctx->type, rel, &entry);
 		if (ls == FAT_LOOKUP_WRONG_TYPE) return VFS_ERR_NOTDIR;
 		if (ls != FAT_LOOKUP_OK) return map_lookup(ls);
 		dir_cluster = entry.first_cluster;
+		is_root = false;
 	}
 
 	int di = alloc_dir_slot(ctx);
@@ -243,6 +321,8 @@ static VFS_Status fat1216_vfs_open_dir(void* fs_ctx, const char* path, VFS_FD* o
 	}
 
 	d->index = 0;
+	d->entry = entry;
+	d->is_root = is_root;
 	d->used = true;
 	*out_fd = (VFS_FD) (VFS_FAT1216_OPEN_MAX + di);
 	return VFS_OK;
@@ -308,6 +388,11 @@ const VFS_FSOps vfs_fat1216_ops = {
 	.read_file = fat1216_vfs_read_file,
 	.write_file = fat1216_vfs_write_file,
 	.seek_file = fat1216_vfs_seek_file,
+	.stat_path = fat1216_vfs_stat_path,
+	.stat_file = fat1216_vfs_stat_file,
+	.flush_file = fat1216_vfs_flush_file,
+	.sync = fat1216_vfs_sync,
+	// unlink_file / rename are left NULL bc this is read-only
 	.make_dir = fat1216_vfs_make_dir,
 	.remove_dir = fat1216_vfs_remove_dir,
 	.open_dir = fat1216_vfs_open_dir,

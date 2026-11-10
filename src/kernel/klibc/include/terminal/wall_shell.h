@@ -218,7 +218,7 @@ extern "C" {
 		const char* description; // Optional. This is used in the `help` output.
 	} ws_command_argument_t;
 
-	typedef struct {
+	typedef struct ws_command {
 		// Required.
 		const char* command_name;
 		// No, I don't like the const char* const* either.
@@ -259,6 +259,22 @@ extern "C" {
 		 */
 		const ws_command_argument_t* arguments;
 		size_t arguments_count;
+
+		/* Optional
+		 * One line summary.
+		 * Shown in the parent's "Subcommands:" help section.
+		 */
+		const char* description;
+
+		/* Optional
+		 * Nested subcommands.
+		 * Matched by name or alias against the token directly after this command.
+		 * If a command has subcommands and no main function, running it bare (or with an unknown subcommand) prints help.
+		 * If it does have a main function, unmatched arguments are passed to that function as normal.
+		 * Subcommands may themselves have subcommands.
+		 */
+		const struct ws_command* subcommands;
+		size_t subcommands_count;
 	} ws_command_t;
 
 	/**

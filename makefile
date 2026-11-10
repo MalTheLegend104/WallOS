@@ -14,7 +14,7 @@ include src/initrd/initrd.mk
 
 # Default args from qemu
 # If they weren't already defined in config/make/qemu_args.mk
-ARGS ?= -vga std -m 5G -M hpet=on -machine q35 -cpu max -smp 4 -serial stdio
+ARGS ?= -vga std -m 5G -M hpet=on -machine q35 -cpu max -smp 4 -serial stdio 
 
 # Distcc is pulled in from config.mk if we have it. If not, it just uses the local system
 WALLOS_C_COMPILER 	:= $(DISTCC) x86_64-wallos-gcc
@@ -35,10 +35,15 @@ export WALLOS_OBJCOPY
 
 FORCED_INCLUDES = -include $(CURDIR)/config/wallos_debug_macros.h -include $(CURDIR)/config/wallos_config.h
 
+GCC_INCLUDE := $(shell $(WALLOS_C_COMPILER) -print-file-name=include)
+# We store the original makefile in THIS_FILE, and we re-invoke this make file several times
+# Just trust me it needs to be this way
+WALLOS_ROOT := $(abspath $(dir $(lastword $(THIS_FILE))))
+
 # Default things for all platforms. This includes things like LIBC, the WallOS, and compile flags.
 DEBUG_SYMBOLS   :=
-C_FLAGS 		:= -ffreestanding -std=gnu99 -Wall -Wextra -Wno-format -nostdlib -lgcc -mno-red-zone -O2 -mcmodel=kernel $(DEBUG_SYMBOLS) $(FORCED_INCLUDES)
-CPP_FLAGS 		:= -ffreestanding -std=c++11 -fno-rtti -Wall -Wextra -Wno-format -nostdlib -lgcc -mno-red-zone -O2 -mcmodel=kernel $(DEBUG_SYMBOLS) $(FORCED_INCLUDES)
+C_FLAGS 		:= -ffreestanding -nostdinc -std=gnu99 -Wall -Wextra -Wno-format -nostdlib -lgcc -mno-red-zone -O2 -mcmodel=kernel -I$(WALLOS_ROOT)/src/libc/include -isystem $(GCC_INCLUDE) $(DEBUG_SYMBOLS) $(FORCED_INCLUDES)
+CPP_FLAGS 		:= -ffreestanding -nostdinc -std=c++11 -fno-rtti -Wall -Wextra -Wno-format -nostdlib -lgcc -mno-red-zone -O2 -mcmodel=kernel -I$(WALLOS_ROOT)/src/libc/include -isystem $(GCC_INCLUDE) $(DEBUG_SYMBOLS) $(FORCED_INCLUDES)
 NASM_FLAGS 		:= $(DEBUG_SYMBOLS)
 LINKER_FLAGS 	:=
 
@@ -59,6 +64,7 @@ WALLOS_C_FLAGS   := $(C_FLAGS)
 WALLOS_CXX_FLAGS := $(CPP_FLAGS)
 WALLOS_ASM_FLAGS := $(NASM_FLAGS)
 WALLOS_LTO_FLAGS := $(LTO_FLAGS)
+export WALLOS_ROOT
 export WALLOS_C_FLAGS
 export WALLOS_CXX_FLAGS
 export WALLOS_ASM_FLAGS

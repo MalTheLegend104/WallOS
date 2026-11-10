@@ -1228,6 +1228,7 @@ typedef struct wallshell_internal_argparse_t {
  */
 struct ws_context {
 	const ws_command_t* command; // Command this context is currently associated with.
+	char path[MAX_COMMAND_BUF];  // Full invoked path, "git remote add"
 	bool parsed;                 // Whether ws_parse_args() has already been run for this invocation.
 #ifdef DISABLE_MALLOC
 	wallshell_argparse_t nodes[MAX_ARGPARSE_NODES];
@@ -1262,7 +1263,7 @@ void ws_internal_context_mutex_check() {
  * @internal
  * @brief Frees/resets whatever is currently stored in the context and re-associates it with a (potentially new) command.
  */
-void ws_internal_context_reset(ws_context_t* ctx, const ws_command_t* command) {
+void ws_internal_context_reset(ws_context_t* ctx, const ws_command_t* command, const char* path) {
 #ifndef DISABLE_MALLOC
 	wallshell_argparse_t* current = ctx->head;
 	while (current) {
@@ -1276,6 +1277,12 @@ void ws_internal_context_reset(ws_context_t* ctx, const ws_command_t* command) {
 #endif // DISABLE_MALLOC
 	ctx->command = command;
 	ctx->parsed = false;
+	if (path) {
+		strncpy(ctx->path, path, sizeof(ctx->path) - 1);
+		ctx->path[sizeof(ctx->path) - 1] = '\0';
+	} else {
+		ctx->path[0] = '\0';
+	}
 }
 
 /**
@@ -1283,7 +1290,7 @@ void ws_internal_context_reset(ws_context_t* ctx, const ws_command_t* command) {
  * @brief Resets the global argparse context. Called as part of ws_cleanAll().
  */
 void ws_internal_cleanContext() {
-	ws_internal_context_reset(&ws_internal_current_context, NULL);
+	ws_internal_context_reset(&ws_internal_current_context, NULL, NULL);
 #ifdef THREADED_SUPPORT
 	if (context_mutex) ws_destroyMutex(context_mutex);
 	context_mutex = NULL;
@@ -1472,7 +1479,9 @@ bool ws_internal_parseBoolToken(const char* token) {
 bool ws_parse_args(ws_context_t* ctx, int argc, char** argv) {
 	if (!ctx || !ctx->command) return false;
 	const ws_command_t* cmd = ctx->command;
-	ws_internal_context_reset(ctx, cmd);
+	char saved_path[MAX_COMMAND_BUF];
+	memcpy(saved_path, ctx->path, sizeof(saved_path));
+	ws_internal_context_reset(ctx, cmd, saved_path);
 
 	size_t generic_seen = 0;
 	for (int i = 1; i < argc; i++) {
@@ -1611,15 +1620,74 @@ double ws_get_double(const ws_context_t* ctx, const char* name) {
 	return node->d;
 }
 
+static bool ws_internal_matchesName(const ws_command_t* cmd, const char* name) {
+	if (cmd->command_name && strcmp(cmd->command_name, name) == 0) return true;
+	for (uint8_t i = 0; i < cmd->alias_count; i++) {
+		if (cmd->aliases[i] && strcmp(cmd->aliases[i], name) == 0) return true;
+	}
+	return false;
+}
+
+static bool ws_internal_hasFunction(const ws_command_t* cmd) {
+	return cmd->main_void || cmd->main_func || cmd->env_func;
+}
+
+static const ws_command_t* ws_internal_findSubcommand(const ws_command_t* cmd, const char* name) {
+	if (!cmd->subcommands) return NULL;
+	for (size_t i = 0; i < cmd->subcommands_count; i++) {
+		if (ws_internal_matchesName(&cmd->subcommands[i], name)) return &cmd->subcommands[i];
+	}
+	return NULL;
+}
+
+const ws_command_t* ws_internal_findCommand(const char* name) {
+	for (size_t i = 0; i < current_command_spot; i++) {
+		if (ws_internal_matchesName(&commands[i], name)) return &commands[i];
+	}
+	return NULL;
+}
+
+static void ws_internal_pathAppend(char* path, size_t size, const char* str) {
+	size_t len = strlen(path);
+	if (len + 1 >= size) return;
+	if (len > 0 && len + 2 < size) path[len++] = ' ';
+	size_t n = strlen(str);
+	if (len + n >= size) n = size - len - 1;
+	memcpy(path + len, str, n);
+	path[len + n] = '\0';
+}
+
+/**
+ * @internal
+ * @brief Walks argv down through nested subcommands.
+ *
+ * On return, *argv[0] is the name token of the deepest matched command, so the result can be dispatched and parsed exactly like a top level command.
+ * `path` holds the canonical full name.
+ * Stops at the first token that is a flag or doesn't match a subcommand.
+ */
+static const ws_command_t* ws_internal_resolveSubcommand(const ws_command_t* cmd, int* argc, char*** argv, char* path, size_t path_size) {
+	path[0] = '\0';
+	ws_internal_pathAppend(path, path_size, cmd->command_name);
+	while (*argc > 1 && cmd->subcommands_count > 0 && (*argv)[1][0] != '-') {
+		const ws_command_t* sub = ws_internal_findSubcommand(cmd, (*argv)[1]);
+		if (!sub) break;
+		cmd = sub;
+		ws_internal_pathAppend(path, path_size, sub->command_name);
+		(*argv)++;
+		(*argc)--;
+	}
+	return cmd;
+}
+
 /**
  * @brief Prints a consistent, auto-generated help entry for a command based on its registered ws_command_argument_t list.
  * @see wall_shell.h for full documentation.
  */
-void ws_printCommandHelp(const ws_command_t* command) {
+void ws_internal_printHelp(const ws_command_t* command, const char* path) {
 	if (!command) return;
 
 	ws_setConsoleColors((ws_color_t) {WS_FG_RED, WS_BG_DEFAULT});
-	printf("\n%s", command->command_name);
+	printf("\n%s", path);
 	if (command->major != 0 || command->minor != 0 || command->patch != 0) {
 		printf(" (v%u.%u.%u)", command->major, command->minor, command->patch);
 	}
@@ -1627,16 +1695,10 @@ void ws_printCommandHelp(const ws_command_t* command) {
 
 	// Usage line.
 	ws_setConsoleColors((ws_color_t) {WS_FG_CYAN, WS_BG_DEFAULT});
-	printf("Usage: %s", command->command_name);
-	for (size_t i = 0; i < command->arguments_count; i++) {
-		const ws_command_argument_t* arg = &command->arguments[i];
-		if (arg->type == WS_ARG_TYPE_GENERIC) {
-			printf(arg->required ? " <%s>" : " [%s]", arg->name);
-		} else {
-			printf(arg->required ? " --%s" : " [--%s]", ws_internal_stripDashes(arg->name));
-		}
+	printf("Usage: %s", path);
+	if (command->subcommands_count > 0) {
+		printf(ws_internal_hasFunction(command) ? " [subcommand]" : " <subcommand>");
 	}
-	printf("\n");
 
 	if (command->alias_count > 0 && command->aliases) {
 		ws_setConsoleColors((ws_color_t) {WS_FG_YELLOW, WS_BG_DEFAULT});
@@ -1644,6 +1706,19 @@ void ws_printCommandHelp(const ws_command_t* command) {
 		ws_setConsoleColors((ws_color_t) {WS_FG_GREEN, WS_BG_DEFAULT});
 		for (uint8_t i = 0; i < command->alias_count; i++) {
 			if (command->aliases[i]) printf("  %s\n", command->aliases[i]);
+		}
+	}
+
+	if (command->subcommands && command->subcommands_count > 0) {
+		ws_setConsoleColors((ws_color_t) {WS_FG_YELLOW, WS_BG_DEFAULT});
+		printf("\nSubcommands:\n");
+		ws_setConsoleColors((ws_color_t) {WS_FG_GREEN, WS_BG_DEFAULT});
+		for (size_t i = 0; i < command->subcommands_count; i++) {
+			const ws_command_t* sub = &command->subcommands[i];
+			if (!sub->command_name) continue;
+			printf("  %-16s", sub->command_name);
+			if (sub->description) printf("  %s", sub->description);
+			printf("\n");
 		}
 	}
 
@@ -1692,15 +1767,22 @@ void ws_printCommandHelp(const ws_command_t* command) {
 	printf("\n");
 }
 
+void ws_printCommandHelp(const ws_command_t* command) {
+	if (!command) return;
+	const ws_context_t* ctx = ws_getCurrentContext();
+	const char* path = (ctx && ctx->command == command && ctx->path[0]) ? ctx->path : command->command_name;
+	ws_internal_printHelp(command, path);
+}
+
 /**
  * @internal
  * @brief Runs the help_func for a command if it has one, otherwise falls back to ws_printCommandHelp().
  */
-void ws_internal_showCommandHelp(const ws_command_t* command, int argc, char** argv) {
+void ws_internal_showCommandHelp(const ws_command_t* command, const char* path, int argc, char** argv) {
 	if (command->help_func) {
 		command->help_func(argc, argv);
 	} else {
-		ws_printCommandHelp(command);
+		ws_internal_printHelp(command, path);
 	}
 }
 
@@ -1774,24 +1856,29 @@ void helpSearch(const char* str) {
 
 /**
  * @internal
- * @brief Finds a registered command by name or alias. Returns NULL if none match.
- */
-const ws_command_t* ws_internal_findCommand(const char* name) {
-	for (size_t i = 0; i < current_command_spot; i++) {
-		if (commands[i].command_name && strcmp(commands[i].command_name, name) == 0) return &commands[i];
-		for (uint8_t alias_idx = 0; alias_idx < commands[i].alias_count; alias_idx++) {
-			if (commands[i].aliases[alias_idx] && strcmp(commands[i].aliases[alias_idx], name) == 0) return &commands[i];
-		}
-	}
-	return NULL;
-}
-
-/**
- * @internal
  * @brief Help function main command
  */
 int helpMain(int argc, char** argv) {
 	ws_context_t* ctx = ws_getCurrentContext();
+
+	if (argc > 2 && argv[1][0] != '-') {
+		const ws_command_t* top = ws_internal_findCommand(argv[1]);
+		if (!top) {
+			ws_internal_argError("Help command not found for: %s", argv[1]);
+			return 0;
+		}
+		char path[MAX_COMMAND_BUF];
+		int sub_argc = argc - 1;
+		char** sub_argv = argv + 1;
+		const ws_command_t* found = ws_internal_resolveSubcommand(top, &sub_argc, &sub_argv, path, sizeof(path));
+		if (sub_argc > 1 && sub_argv[1][0] != '-') {
+			ws_internal_argError("\"%s\" has no subcommand \"%s\".", path, sub_argv[1]);
+			return 0;
+		}
+		ws_internal_showCommandHelp(found, path, sub_argc, sub_argv);
+		return 0;
+	}
+
 	if (!ws_parse_args(ctx, argc, argv)) return 1;
 
 	if (ws_has_arg(ctx, "search")) {
@@ -1806,7 +1893,7 @@ int helpMain(int argc, char** argv) {
 			ws_internal_argError("Help command not found for: %s", name);
 			return 0;
 		}
-		ws_internal_showCommandHelp(found, argc - 1, argv + 1);
+		ws_internal_showCommandHelp(found, found->command_name, argc - 1, argv + 1);
 		return 0;
 	}
 
@@ -1820,19 +1907,18 @@ int helpMain(int argc, char** argv) {
 
 	// Find the longest command name.
 	int max_name_length = 0;
-	int command_count = 0;
+	// int command_count = 0;
 
-	for (int i = 0; i < current_command_spot; i++) {
+	for (size_t i = 0; i < current_command_spot; i++) {
 
 		if (!commands[i].command_name)
 			continue;
 
 		int length = strlen(commands[i].command_name);
 
-		if (length > max_name_length)
-			max_name_length = length;
+		if (length > max_name_length) max_name_length = length;
 
-		command_count++;
+		// command_count++;
 	}
 
 	// Space between columns.
@@ -2359,36 +2445,44 @@ ws_error_t ws_executeCommand(char* command) {
 
 	// Call Command (if it exists)
 
-	const ws_command_t* found = ws_internal_findCommand(argv[0]);
-	if (found) {
+	const ws_command_t* top = ws_internal_findCommand(argv[0]);
+	if (top) {
+		// Work on copies so the cleanup below still frees the original argv.
+		char path[MAX_COMMAND_BUF];
+		int cmd_argc = argc;
+		char** cmd_argv = argv;
+		const ws_command_t* found = ws_internal_resolveSubcommand(top, &cmd_argc, &cmd_argv, path, sizeof(path));
+
 		CONTEXT_MUTEX_CHECK;
 		LOCK_CONTEXT_MUTEX;
+		ws_internal_context_reset(&ws_internal_current_context, found, path);
 
-		if (ws_internal_wantsHelp(argc, argv)) {
-			ws_internal_context_reset(&ws_internal_current_context, found);
-			ws_internal_showCommandHelp(found, argc, argv);
+		if (ws_internal_wantsHelp(cmd_argc, cmd_argv)) {
+			ws_internal_showCommandHelp(found, path, cmd_argc, cmd_argv);
+		} else if (!ws_internal_hasFunction(found)) {
+			// A pure "group" command
+			// nothing to run, so point the user at its subcommands
+			if (cmd_argc > 1 && cmd_argv[1][0] != '-') {
+				ws_internal_argError("\"%s\" has no subcommand \"%s\".", path, cmd_argv[1]);
+			}
+			ws_internal_printHelp(found, path);
 		} else {
-			ws_internal_context_reset(&ws_internal_current_context, found);
-
 			int result;
 			if (found->env_func) {
-				result = found->env_func(argc, argv, envp);
+				result = found->env_func(cmd_argc, cmd_argv, envp);
 			} else if (found->main_func) {
-				result = found->main_func(argc, argv);
-			} else if (found->main_void) {
-				result = found->main_void();
+				result = found->main_func(cmd_argc, cmd_argv);
 			} else {
-				result = 0;
+				result = found->main_void();
 			}
 
 			if (result != 0) {
-				// If the command function returns a non-zero value, it may indicate an error
 				ws_setConsoleColors((ws_color_t) {WS_FG_BRIGHT_RED, WS_BG_DEFAULT});
 				printf("Command exited with code: %d\n", result);
 			}
 		}
 
-		ws_internal_context_reset(&ws_internal_current_context, NULL);
+		ws_internal_context_reset(&ws_internal_current_context, NULL, NULL);
 		UNLOCK_CONTEXT_MUTEX;
 		goto cleanup;
 	}
@@ -2777,6 +2871,8 @@ bool ws_compareCommands(const ws_command_t c1, const ws_command_t c2) {
 	if (c1.env_func != c2.env_func) return false;
 	if (c1.arguments != c2.arguments) return false;
 	if (c1.arguments_count != c2.arguments_count) return false;
+	if (c1.subcommands != c2.subcommands) return false;
+	if (c1.subcommands_count != c2.subcommands_count) return false;
 	return true;
 }
 

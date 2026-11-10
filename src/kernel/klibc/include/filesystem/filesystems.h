@@ -131,6 +131,18 @@ extern "C" {
 	 */
 	filesystem_status_t filesystem_register(known_fs_types_t type, const VFS_FSOps* ops);
 
+	/**
+	 * @brief Resolve a path to a relative file given the CWD.
+	 *
+	 * @param cwd Current working directory of the resolved path.
+	 * @param input_file File name we are resolving
+	 * @param out Output buffer for the resolved path.
+	 * @param out_size Size of the output buffer
+	 * @return true If sucessfully parsed. This DOES NOT mean the file is a valid file, only an absolute path.
+	 * @return false Otherwise (out_size not big enough, malformed path, etc.).
+	 */
+	bool filesystem_resolve_path(const char* cwd, const char* input_file, char* out, size_t out_size);
+
 	bool find_fs_type_by_name(const char* name, known_fs_types_t* out_type);
 	const char* fs_type_name(known_fs_types_t type);
 	void print_fs_name_list(void);

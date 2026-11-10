@@ -28,6 +28,8 @@ extern "C" {
 		bool used;
 		fat_dirent_list_t listing; //< Snapshot of the directory taken at opendir.
 		size_t index; //< Next entry to return from read_dir.
+		fat_resolved_dirent_t entry; //< Directory\'s own entry (unused for the root).
+		bool is_root; //< True when this is the volume root (no entry).
 	} vfs_fat32_dir_t;
 
 	/* Driver context (passed as fs_ctx to VFS_Mount) */

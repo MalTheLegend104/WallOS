@@ -226,7 +226,7 @@ uint64_t* vmm_pt_walk(uint64_t* root, uint64_t virt, int* level) {
 int vmm_pt_map(uint64_t* root, uint64_t virt, uint64_t phys, uint64_t hwflags, int level) {
 	// Intermediate entries are as permissive as possible
 	// The leaf decides what's actually allowed
-	uint64_t inter = BIT_PRESENT | BIT_WRITE | (vmm_is_user_addr(virt) ? BIT_USR : 0);
+	uint64_t inter = BIT_PRESENT | BIT_WRITE | ((root != vmm_kernel_pml4 && vmm_is_user_addr(virt)) ? BIT_USR : 0);
 
 	uint64_t* table = root;
 	for (int lvl = 4; lvl > level; lvl--) {
@@ -632,6 +632,7 @@ static void make_kernel_slot(int slot) {
 
 #include <system/idt.h>
 static void vmm_user_fault(address_space_t*, uintptr_t, uint64_t err, struct interrupt_regs* regs) {
+	// printf_serial("[VMM] User page faulted with 0x%llx\r\n", err);
 	task_fault((int) ((regs->vector & 0xFF) | ((err & 0xFFFF) << 8)));
 }
 

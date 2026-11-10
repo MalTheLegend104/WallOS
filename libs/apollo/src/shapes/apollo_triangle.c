@@ -1,11 +1,14 @@
 /**
-* @file apollo_triangle.c
+ * @file apollo_triangle.c
  * @brief Triangles implementation in WallOS Apollo
  * @version v0.1
  * @date 8/29/2024
  */
 #include <apollo.h>
+#include <stddef.h>
 #include <stdlib.h>
+
+static inline int abs(int i) { return i < 0 ? -i : i; }
 
 void apollo_draw_triangle(framebuffer_t* fb, coordinate_pair* pairs, apollo_color_t color) {
 	if (fb == NULL || fb->info == NULL) return;
@@ -85,10 +88,10 @@ void draw_flat_triangle(framebuffer_t* fb, coordinate_pair p1, coordinate_pair p
 
 	while (true) {
 		// Set the current pixel
-		coordinate_pair right = { bottom_right.x, bottom_right.y };
-		coordinate_pair left = { bottom_left.x, bottom_left.y };
+		coordinate_pair right = {bottom_right.x, bottom_right.y};
+		coordinate_pair left = {bottom_left.x, bottom_left.y};
 
-		//apollo_set_point(fb, point, color);
+		// apollo_set_point(fb, point, color);
 		apollo_draw_line(fb, left, right, color);
 
 		// Check if the line is complete
@@ -142,13 +145,13 @@ void apollo_fill_triangle(framebuffer_t* fb, coordinate_pair* pairs, apollo_colo
 		for (int y = p1.y; y <= p3.y; y++) {
 			int x_start = interpolate(p1, p2, y);
 			int x_end = interpolate(p1, p3, y);
-			apollo_draw_line(fb, (coordinate_pair) { x_start, y }, (coordinate_pair) { x_end, y }, color);
+			apollo_draw_line(fb, (coordinate_pair) {x_start, y}, (coordinate_pair) {x_end, y}, color);
 		}
 	} else if (p1.y == p2.y) {
 		for (int y = p1.y; y <= p3.y; y++) {
 			int x_start = interpolate(p1, p3, y); // Interpolate x for v1->v3 edge
 			int x_end = interpolate(p2, p3, y);   // Interpolate x for v2->v3 edge
-			apollo_draw_line(fb, (coordinate_pair) { x_start, y }, (coordinate_pair) { x_end, y }, color);
+			apollo_draw_line(fb, (coordinate_pair) {x_start, y}, (coordinate_pair) {x_end, y}, color);
 		}
 	} else {
 		// General triangle - split into a flat-top and a flat-bottom triangle
@@ -161,14 +164,14 @@ void apollo_fill_triangle(framebuffer_t* fb, coordinate_pair* pairs, apollo_colo
 		for (int y = p1.y; y <= p4.y; y++) {
 			int x_start = interpolate(p1, p2, y);
 			int x_end = interpolate(p1, p4, y);
-			apollo_draw_line(fb, (coordinate_pair) { x_start, y }, (coordinate_pair) { x_end, y }, color);
+			apollo_draw_line(fb, (coordinate_pair) {x_start, y}, (coordinate_pair) {x_end, y}, color);
 		}
 
 		// Flat Top with new coordinate
 		for (int y = p2.y; y <= p3.y; y++) {
 			int x_start = interpolate(p2, p3, y);
 			int x_end = interpolate(p4, p3, y);
-			apollo_draw_line(fb, (coordinate_pair) { x_start, y }, (coordinate_pair) { x_end, y }, color);
+			apollo_draw_line(fb, (coordinate_pair) {x_start, y}, (coordinate_pair) {x_end, y}, color);
 		}
 	}
 }

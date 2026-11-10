@@ -39,6 +39,23 @@ extern "C" {
 	WALLOS_NORETURN void task_fault(int code);
 
 	/**
+	 * @brief End the task with the reason being a failed assert.
+	 * Used when the kernel allowed something that shouldn't be possible (syscall from syscall for example).
+	 * Fault is (likely) the kernel, not the user.
+	 * @param code A TASK_ASSERT_* reason
+	 */
+	WALLOS_NORETURN void task_fail_assert(int code);
+
+	/**
+	 * @brief End the task with the reason being a violation.
+	 * Used by the kernel when the task created an unsafe condition, and cannot be returned to.
+	 * Different than a regular fault or assertion.
+	 * This should be rarely used, most syscalls should have very safe paths.
+	 * @param code Something that can be used to determine where this came from.
+	 */
+	WALLOS_NORETURN void task_violation(int code);
+
+	/**
 	 * @brief Wait for a child to end and collect how it ended.
 	 * The id is invalid afterwards.
 	 * Only the task's parent may wait.

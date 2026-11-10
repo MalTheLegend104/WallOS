@@ -439,25 +439,52 @@ void setup_serial_interrupts() {
 // Serial CLI command
 // ------------------------------------------------------------------------------------------------
 // ------------------------------------------------------------------------------------------------
-static int cmd_serial_status() {
+#include <terminal/terminal.h>
+
+// Parses a hex address string. Returns false (after printing an error) if it's not valid.
+static bool serial_parse_addr(const char* str, uint16_t* out) {
+	char* end;
+	uint16_t addr = (uint16_t) strtol(str, &end, 16);
+	if (*end != '\0' || addr == 0) {
+		printf("serial: invalid address\n");
+		return false;
+	}
+	*out = addr;
+	return true;
+}
+
+// ------------------------------------------------------------------------------------------------
+// serial status
+// ------------------------------------------------------------------------------------------------
+static int cmd_serial_status(int argc, char** argv) {
+	ws_context_t* ctx = ws_getCurrentContext();
+	if (!ws_parse_args(ctx, argc, argv)) return 1;
+
 	bool any = false;
 	for (long unsigned i = 0; i < PORT_COUNT; i++) {
 		if (!active_ports[i].present) continue;
-		printf("  COM%d @ 0x%X [active]\n", i + 1, active_ports[i].base);
+		printf("  COM%lu @ 0x%X [active]\n", i + 1, active_ports[i].base);
 		any = true;
 	}
-	if (!any)
+	if (!any) {
 		printf("  No active serial ports detected.\n");
+	}
 	return 0;
 }
 
-static int cmd_serial_init(const char* addr_str) {
-	char* end;
-	uint16_t addr = (uint16_t) strtol(addr_str, &end, 16);
-	if (*end != '\0' || addr == 0) {
-		printf("serial: invalid address\n");
-		return 1;
-	}
+// ------------------------------------------------------------------------------------------------
+// serial init <addr>
+// ------------------------------------------------------------------------------------------------
+static const ws_command_argument_t serial_init_args[] = {
+	{WS_ARG_TYPE_GENERIC, true, "addr", NULL, "Base I/O address of the port, in hex (e.g. 3F8)."},
+};
+
+static int cmd_serial_init(int argc, char** argv) {
+	ws_context_t* ctx = ws_getCurrentContext();
+	if (!ws_parse_args(ctx, argc, argv)) return 1;
+
+	uint16_t addr;
+	if (!serial_parse_addr(ws_get_generic(ctx, "addr"), &addr)) return 1;
 
 	if (!detect_uart(addr)) {
 		printf("serial: no UART detected at address\n");
@@ -489,26 +516,36 @@ static int cmd_serial_init(const char* addr_str) {
 	return 0;
 }
 
-static int cmd_serial_send(const char* target, const char* msg) {
+// ------------------------------------------------------------------------------------------------
+// serial send <addr|all> <msg>
+// ------------------------------------------------------------------------------------------------
+static const ws_command_argument_t serial_send_args[] = {
+	{WS_ARG_TYPE_GENERIC, true, "target", NULL, "Port address in hex, or 'all' for every active port."},
+	{WS_ARG_TYPE_GENERIC, true, "msg", NULL, "Message to send. Quote it if it contains spaces."},
+};
+
+static int cmd_serial_send(int argc, char** argv) {
+	ws_context_t* ctx = ws_getCurrentContext();
+	if (!ws_parse_args(ctx, argc, argv)) return 1;
+
+	const char* target = ws_get_generic(ctx, "target");
+	const char* msg = ws_get_generic(ctx, "msg");
+
 	if (strcmp(target, "all") == 0) {
 		for (long unsigned i = 0; i < PORT_COUNT; i++) {
-			if (active_ports[i].present == true) {
+			if (active_ports[i].present) {
 				write_string_serial_port(active_ports[i].base, msg);
 			}
 		}
 		return 0;
 	}
 
-	char* end;
-	uint16_t addr = (uint16_t) strtol(target, &end, 16);
-	if (*end != '\0' || addr == 0) {
-		printf("serial: invalid address\n");
-		return 1;
-	}
+	uint16_t addr;
+	if (!serial_parse_addr(target, &addr)) return 1;
 
 	for (long unsigned i = 0; i < PORT_COUNT; i++) {
 		if (active_ports[i].present && active_ports[i].base == addr) {
-			write_string_serial_port(addr, msg);  // Hardware send
+			write_string_serial_port(addr, msg); // Hardware send
 			return 0;
 		}
 	}
@@ -517,48 +554,36 @@ static int cmd_serial_send(const char* target, const char* msg) {
 	return 1;
 }
 
-#include <terminal/terminal.h>
-const ws_command_argument_t serial_cli_args[] = {
-	{WS_ARG_TYPE_GENERIC, false, "command", NULL, "One of: status, init, send."},
-	{WS_ARG_TYPE_GENERIC, false, "arg1", NULL, "Address (init), or address/'all' (send)."},
-	{WS_ARG_TYPE_GENERIC, false, "arg2", NULL, "Message to send (send only)."},
+// ------------------------------------------------------------------------------------------------
+// serial
+// ------------------------------------------------------------------------------------------------
+static const ws_command_t serial_subs[] = {
+	{
+		.command_name = "status",
+		.description = "List active serial ports.",
+		.main_func = cmd_serial_status,
+	},
+	{
+		.command_name = "init",
+		.description = "Initialise and register a port.",
+		.main_func = cmd_serial_init,
+		.arguments = serial_init_args,
+		.arguments_count = sizeof(serial_init_args) / sizeof(serial_init_args[0]),
+	},
+	{
+		.command_name = "send",
+		.description = "Send a message to one or all ports.",
+		.main_func = cmd_serial_send,
+		.arguments = serial_send_args,
+		.arguments_count = sizeof(serial_send_args) / sizeof(serial_send_args[0]),
+	},
 };
-const size_t serial_cli_args_count = sizeof(serial_cli_args) / sizeof(serial_cli_args[0]);
 
-int serial_cli_cmd(int argc, char** argv) {
-	ws_context_t* ctx = ws_getCurrentContext();
-
-	if (!ws_parse_args(ctx, argc, argv) || !ws_has_arg(ctx, "command")) {
-		// ws_printCommandHelp(
-		printf("serial <command> [arg1] [arg2]\r\nUse \"help serial\" to get more information.\r\n");
-		return 0;
-	}
-
-	const char* cmd = ws_get_generic(ctx, "command");
-
-	if (strcmp(cmd, "status") == 0) {
-		return cmd_serial_status();
-	}
-
-	if (strcmp(cmd, "init") == 0) {
-		if (!ws_has_arg(ctx, "arg1")) {
-			printf("serial: init requires <addr>\n");
-			return 1;
-		}
-		return cmd_serial_init(ws_get_generic(ctx, "arg1"));
-	}
-
-	if (strcmp(cmd, "send") == 0) {
-		if (!ws_has_arg(ctx, "arg1") || !ws_has_arg(ctx, "arg2")) {
-			printf("serial: send requires <addr|all> <msg>\n");
-			return 1;
-		}
-		return cmd_serial_send(ws_get_generic(ctx, "arg1"), ws_get_generic(ctx, "arg2"));
-	}
-
-	printf("serial: unknown subcommand\n");
-	return 1;
-}
+const ws_command_t serial_command = {
+	.command_name = "serial",
+	.subcommands = serial_subs,
+	.subcommands_count = sizeof(serial_subs) / sizeof(serial_subs[0]),
+};
 
 // ------------------------------------------------------------------------------------------------
 // ------------------------------------------------------------------------------------------------

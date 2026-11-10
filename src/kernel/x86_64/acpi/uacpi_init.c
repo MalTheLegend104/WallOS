@@ -1,32 +1,31 @@
 #ifdef WALLOS_USE_UACPI
 #include <uacpi/acpi.h>
 
-#include <uacpi/uacpi.h>
-#include <uacpi/uacpi.h>
+#include <uacpi/event.h>
+#include <uacpi/notify.h>
+#include <uacpi/opregion.h>
 #include <uacpi/tables.h>
 #include <uacpi/types.h>
-#include <uacpi/opregion.h>
-#include <uacpi/notify.h>
-#include <uacpi/event.h>
+#include <uacpi/uacpi.h>
 #include <uacpi/utilities.h>
 
 // We probably aren't supposed to use this, but it provides super useful things to us
 #include <uacpi/internal/tables.h>
 
+#include <ctype.h>
+#include <stdarg.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <stdint.h>
-#include <stdarg.h>
 #include <string.h>
-#include <ctype.h>
 
-#include <panic.h>
 #include <drivers/serial.h>
 #include <klibc/logger.h>
+#include <panic.h>
 
-#include <acpi/acpi_init.h>
 #include <acpi/acpi_api.h>
-#include <wall_shell.h>
+#include <acpi/acpi_init.h>
+#include <terminal/wall_shell.h>
 
 static volatile bool power_button_pressed = false;
 static volatile bool sleep_button_pressed = false;
@@ -144,7 +143,7 @@ void acpi_install_ec_handler(void) {
 }
 
 void init_failure(const char* str) {
-	const char* msg[] = { "uACPI initialization failed: ", str };
+	const char* msg[] = {"uACPI initialization failed: ", str};
 	printf("uACPI initialization failed: %s\n", str);
 	printf_serial("uACPI initialization failed: %s\r\n", str);
 
@@ -389,18 +388,16 @@ uacpi_iteration_decision uacpi_match_cb(void* user, struct uacpi_installed_table
 	struct acpi_sdt_hdr hdr = tbl->hdr;
 
 	printf("Table %llu: %.4s | OEM ID: %.6s | OEM Table ID: %.8s\n",
-		idx,
-		hdr.signature,
-		hdr.oemid,
-		hdr.oem_table_id
-	);
+		   idx,
+		   hdr.signature,
+		   hdr.oemid,
+		   hdr.oem_table_id);
 
 	printf_serial("Table %llu: %.4s | OEM ID: %.6s | OEM Table ID: %.8s\r\n",
-		idx,
-		hdr.signature,
-		hdr.oemid,
-		hdr.oem_table_id
-	);
+				  idx,
+				  hdr.signature,
+				  hdr.oemid,
+				  hdr.oem_table_id);
 
 	return UACPI_ITERATION_DECISION_CONTINUE;
 }
@@ -429,14 +426,14 @@ static void print_fadt(void) {
 
 	printf("Making assumption system is a: ");
 	switch (fadt->preferred_pm_profile) {
-		case 0: printf("Unspecified\n"); break;
-		case 1: printf("Desktop\n"); break;
-		case 2: printf("Mobile\n"); break;
-		case 3: printf("Workstation\n"); break;
-		case 4: printf("Enterprise Server\n"); break;
-		case 5: printf("SOHO Server\n"); break;
-		case 6: printf("Appliance PC\n"); break;
-		case 7: printf("Performance Server\n"); break;
+		case 0:  printf("Unspecified\n"); break;
+		case 1:  printf("Desktop\n"); break;
+		case 2:  printf("Mobile\n"); break;
+		case 3:  printf("Workstation\n"); break;
+		case 4:  printf("Enterprise Server\n"); break;
+		case 5:  printf("SOHO Server\n"); break;
+		case 6:  printf("Appliance PC\n"); break;
+		case 7:  printf("Performance Server\n"); break;
 		default: printf("Reserved... (how did you get here?)\n"); break;
 	}
 }
@@ -463,9 +460,9 @@ static void print_hpet(void) {
 
 	printf("Address:\n");
 	printf("  Address Space:  0x%02X (%s)\n",
-		hpet->address.address_space_id,
-		hpet->address.address_space_id == 0 ? "System Memory" :
-		hpet->address.address_space_id == 1 ? "System I/O" : "Other");
+		   hpet->address.address_space_id,
+		   hpet->address.address_space_id == 0 ? "System Memory" : hpet->address.address_space_id == 1 ? "System I/O"
+																									   : "Other");
 	printf("  Bit Width:      %u\n", hpet->address.register_bit_width);
 	printf("  Bit Offset:     %u\n", hpet->address.register_bit_offset);
 	printf("  Access Size:    %u\n", hpet->address.access_size);
@@ -519,7 +516,10 @@ static void print_table_info(const char* sig) {
 		for (uint32_t i = 0; i < count; i++) {
 			struct acpi_mcfg_allocation* alloc = (struct acpi_mcfg_allocation*) (ptr + i * sizeof(struct acpi_mcfg_allocation));
 			printf("  - Base Address: 0x%llX (Segment %u, Busses %u-%u)\n",
-				alloc->address, alloc->segment, alloc->start_bus, alloc->end_bus);
+				   alloc->address,
+				   alloc->segment,
+				   alloc->start_bus,
+				   alloc->end_bus);
 		}
 	} else if (!memcmp(S, "DSDT", 4) || !memcmp(S, "SSDT", 4)) {
 		printf("  - AML Bytecode Length: %u\n", hdr->length - sizeof(struct acpi_sdt_hdr));
@@ -532,8 +532,8 @@ static void print_table_info(const char* sig) {
 
 // Referenced from kmain() when registering the "acpi" command.
 const ws_command_argument_t acpi_args[] = {
-	{ WS_ARG_TYPE_GENERIC, true,  "subcommand", NULL, "One of: hpet, fadt, list, walk, device, info." },
-	{ WS_ARG_TYPE_GENERIC, false, "target",     NULL, "ACPI path (for 'device') or table signature (for 'info')." },
+	{WS_ARG_TYPE_GENERIC, true, "subcommand", NULL, "One of: hpet, fadt, list, walk, device, info."},
+	{WS_ARG_TYPE_GENERIC, false, "target", NULL, "ACPI path (for 'device') or table signature (for 'info')."},
 };
 const size_t acpi_args_count = sizeof(acpi_args) / sizeof(acpi_args[0]);
 
