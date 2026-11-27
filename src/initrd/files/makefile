@@ -6,7 +6,7 @@ ROOT_DIR = "$(CURDIR)/root"
 all: install
 
 build:
-	@x86_64-wallos-gcc -z secleparate-code -z max-page-size=4096 -mno-red-zone $(ROOT_DIR)/test.c -o $(ROOT_DIR)/a.out
+	@x86_64-wallos-gcc -z separate-code -z max-page-size=4096 -mno-red-zone $(ROOT_DIR)/test.c -o $(ROOT_DIR)/a.out
 	@x86_64-wallos-gcc -z separate-code -z max-page-size=4096 -mno-red-zone $(ROOT_DIR)/test2.c -o $(ROOT_DIR)/a2.out
 	@strip $(ROOT_DIR)/a.out
 	@strip $(ROOT_DIR)/a2.out
