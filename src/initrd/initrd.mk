@@ -51,7 +51,7 @@ END_COLOR	  ?= \033[0m
 
 # FAT image settings
 IMAGE_NAME = initrd.img
-IMAGE_SIZE_MB = 2
+IMAGE_SIZE_MB = 4
 IMAGE_FILE = $(CURDIR)/dist/$(IMAGE_NAME)
 
 initrd: build_projects image

@@ -1,6 +1,7 @@
 #ifndef WALLOS_TASK_H
 #define WALLOS_TASK_H
 
+#include <filesystem/vfs.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -98,6 +99,7 @@ extern "C" {
 		fd_inherit_t fd_mode;   /* 0 = FD_INHERIT_CLONE                                     */
 		const fd_map_t* fd_map; /* Redirections (stdio, pipes). Only has to live until task_create returns. */
 		size_t fd_map_count;
+		char* cwd;
 	} task_create_info_t;
 
 	/* Starting point for task_create().
@@ -163,6 +165,8 @@ extern "C" {
 		fd_table_t* files; //< NULL for kernel tasks. Owned reference, may be shared with sibling threads.
 		file_t* pinned_file; //< File reference held by an active syscall. Dropped at destruction.
 		void* io_buf; //< Syscalls use this, freed by fd_task_teardown and fd_task_teardown_deferred. See sys_open/close/etc for usage.
+
+		char* cwd; //< Current working directory. kalloc'd, owned by the task, may be NULL. Change it with task_set_cwd().
 
 		// I assume I will need this on all platforms, if not an empty struct should get compiled out.
 		// I will make sure the arch_task struct is in the porting doc eventually.

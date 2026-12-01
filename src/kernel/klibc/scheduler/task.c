@@ -1,9 +1,11 @@
 #include "scheduler/task.h"
 #include <drivers/serial.h>
+#include <filesystem/filesystems.h>
 #include <string.h>
 
 #include <memory/kernel_alloc.h>
 #include <scheduler/sched_internal.h>
+#include <terminal/wall_shell.h>
 
 /* One lock protects the parent/child tree and the id registry.
  * Held only for short pointer "surgery" and IPI sends.
@@ -53,6 +55,26 @@ static task_t* registry_find(task_id_t id) { /* tree_lock held */
 	}
 
 	return NULL;
+}
+
+bool task_set_cwd(task_t* t, const char* path) {
+	char* copy = NULL;
+
+	if (path && path[0] != '\0') {
+		size_t len = strlen(path);
+		if (len > VFS_PATH_MAX) return false;
+
+		copy = kalloc(len + 1);
+		if (!copy) return false;
+		memcpy(copy, path, len + 1);
+	}
+
+	// Copy before freeing, path may point into the old cwd
+	char* old = t->cwd;
+	t->cwd = copy;
+	if (old) kfree(old);
+
+	return true;
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -129,9 +151,22 @@ task_id_t task_create(const task_create_info_t* info) {
 
 	task_id_t id = t->id;
 
+	// If a task has an explicit CWD, it obvious gets it
+	// If it doesn't, it inherits the parents
+	// Otherwise it was spawned by something without a CWD, meaning it was spawned by an early boot task, and inherits the kernel terminals
+	const char* cwd = info->cwd;
+	if (!cwd) cwd = (creator && creator->files) ? creator->cwd : ws_getCWD();
+
+	if (!task_set_cwd(t, cwd)) {
+		kfree(stack);
+		kfree(t);
+		return TASK_ID_INVALID;
+	}
+
 	if (info->as) {
 		int rc = fd_table_spawn(creator ? creator->files : NULL, info->fd_mode, info->fd_map, info->fd_map_count, &t->files);
 		if (rc != 0) {
+			task_set_cwd(t, NULL);
 			kfree(stack);
 			kfree(t);
 			return TASK_ID_INVALID;
@@ -270,6 +305,7 @@ void sched_reap_zombies(cpu_t* c) {
 		t->stack_base = NULL;
 		if (t->owns_arg) kfree(t->arg); // TASK_CREATE_OWN_ARG, nothing else will ever free it
 		t->arg = NULL;
+		task_set_cwd(t, NULL); // freed here so zombies don't hold on to it
 
 		fd_task_teardown_deferred(t);
 

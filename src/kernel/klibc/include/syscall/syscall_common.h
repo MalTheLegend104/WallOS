@@ -25,7 +25,7 @@ extern "C" {
 	SYSCALL(munmap);
 	SYSCALL(mprotect);
 	SYSCALL(fs_base);
-	// SYSCALL(get_clock);
+	SYSCALL(get_clock);
 	// SYSCALL(futex_wait);
 	// SYSCALL(futex_wake);
 	SYSCALL(isatty);
@@ -47,7 +47,8 @@ extern "C" {
 		SYSCALL_DEF(SYS_MUNMAP, munmap, 2),
 		SYSCALL_DEF(SYS_MPROTECT, mprotect, 3),
 		SYSCALL_DEF(SYS_SET_FS_BASE, fs_base, 1),
-		// 12..14 not implemented yet
+		SYSCALL_DEF(SYS_CLOCK_GET, get_clock, 2),
+		// 13..14 not implemented yet
 		SYSCALL_DEF(SYS_ISATTY, isatty, 1),
 	};
 

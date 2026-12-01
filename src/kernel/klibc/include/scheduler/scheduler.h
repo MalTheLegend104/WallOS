@@ -105,6 +105,17 @@ extern "C" {
 	bool task_wake_id(task_id_t id);
 
 	/**
+	 * @brief Replace a task's current working directory with a copy of path.
+	 * Only safe on the calling task, or on a task that isn't queued yet.
+	 *
+	 * @param t Task to update.
+	 * @param path New directory. NULL or "" clears it. The path is not validated.
+	 * @return true If the cwd was updated.
+	 * @return false Otherwise (longer than VFS_PATH_MAX, or out of memory). The old cwd is kept.
+	 */
+	bool task_set_cwd(task_t* t, const char* path);
+
+	/**
 	 * @brief Wait until this task's blocked flag is cleared. Second half of a block.
 	 *
 	 * Use it after task_block_begin() when you need the flag set *while you still hold your own lock* (the race-free pattern, see sched_block_current()).

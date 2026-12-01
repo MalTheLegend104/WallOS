@@ -1,3 +1,4 @@
+#include <filesystem/filesystems.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
@@ -57,6 +58,31 @@ static void* io_scratch(task_t* t) {
 	return t->io_buf;
 }
 
+// The scratch buffer holds both the raw user path and the resolved one
+_Static_assert(2 * VFS_PATH_MAX <= SYS_IO_CHUNK, "io scratch buffer too small for path resolution");
+
+// Copy a path in from userspace and resolve it against the task's cwd.
+static int user_path(task_t* t, const void* upath, const char** out) {
+	char* raw = io_scratch(t);
+	if (!raw) return E_NOMEM;
+
+	char* resolved = raw + VFS_PATH_MAX;
+
+	size_t len = strncpy_from_user(raw, upath, VFS_PATH_MAX);
+
+	if (len == (size_t) VMM_EFAULT) return E_FAULT;
+	if (len >= VFS_PATH_MAX) return E_INVALID; // too long, raw may not be terminated
+	if (len == 0) return E_NOENTRY; // "" must not resolve to the cwd
+
+	// A task without a cwd is treated as being at the root
+	const char* cwd = (t->cwd && t->cwd[0] != '\0') ? t->cwd : "/";
+
+	if (!filesystem_resolve_path(cwd, raw, resolved, VFS_PATH_MAX)) return E_INVALID;
+
+	*out = resolved;
+	return 0;
+}
+
 // ------------------------------------------------------------------------------------------------
 // open / close
 // ------------------------------------------------------------------------------------------------
@@ -81,18 +107,9 @@ SYSCALL(open) {
 	int rc = copy_to_user(uout, &probe, sizeof probe); /* don't create a file we can't report */
 	if (rc != 0) return rc;
 
-	char* path = io_scratch(cur);
-	if (!path) return E_NOMEM;
-
-	size_t len = 0;
-
-	len = strncpy_from_user(path, upath, VFS_PATH_MAX);
-
-	if (len == (size_t) VMM_EFAULT) return E_FAULT;
-	if (len == 0) return E_NOENTRY;
-
-	// TODO: need cwd, should be in task_t
-	// until then relative paths are passed through untouched
+	const char* path = NULL;
+	rc = user_path(cur, upath, &path);
+	if (rc != 0) return rc;
 
 	uint32_t vflags = acc; // VFS_O_RDONLY/WRONLY/RDWR share their numbering with the ABI access mode
 

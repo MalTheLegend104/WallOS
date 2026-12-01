@@ -115,7 +115,7 @@ static void vfs_op_release(file_t* f) {
 	VFS_Status st = VFS_Close(v->vfs);
 	vfs_big_unlock();
 
-	printf_serial("[FD] VFS_Close failed with %d from task %d (%s)\r\n", st, cpu_current()->current->id, cpu_current()->current->name);
+	if (st != VFS_OK) printf_serial("[FD] VFS_Close failed with %d from task %d (%s)\r\n", st, cpu_current()->current->id, cpu_current()->current->name);
 
 	kfree(v);
 }

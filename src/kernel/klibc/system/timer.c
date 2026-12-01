@@ -1,7 +1,7 @@
-#include <system/timer.h>
-#include <string.h>
-#include <memory/kernel_alloc.h>
 #include <arch.h>
+#include <memory/kernel_alloc.h>
+#include <string.h>
+#include <system/timer.h>
 
 static counter_clock_t* counter_list = NULL;
 static counter_clock_t* counter_best = NULL;
@@ -24,24 +24,24 @@ static timer_callback_t* callback_list = NULL;
 // Cached clock for us/ns waits
 // ------------------------------------------------------------------------------------------------
 
-// This cache holds the pointer to the best clock, the read() function for that clock, 
+// This cache holds the pointer to the best clock, the read() function for that clock,
 // and computed ticks_per_X so we avoid division on every call.
 // This makes time calculations a simple 64x64->128-bit multiply + shift
 typedef struct {
 	counter_clock_t* clock;
-	uint64_t(*read)(counter_clock_t* self);
+	uint64_t (*read)(counter_clock_t* self);
 	uint64_t ticks_per_us_q32; /* (frequency_hz << 32) / 1,000,000 */
 	uint64_t ticks_per_ns_q32; /* (frequency_hz << 32) / 1,000,000,000 */
 } best_counter_cache_t;
 
 #define TICK_SCALE_SHIFT 32
 
-static best_counter_cache_t best_counter_cache = { 0 };
+static best_counter_cache_t best_counter_cache = {0};
 
 static void refresh_best_counter_cache(void) {
 	if (!counter_best) {
 		// idk how we got here, but if there's no best counter, we need to make sure the cache is zero
-		best_counter_cache = (best_counter_cache_t){ 0 };
+		best_counter_cache = (best_counter_cache_t) {0};
 		return;
 	}
 
@@ -131,6 +131,63 @@ bool wallclock_read(wall_time_t* out) {
 wallclock_t* wallclock_get_best(void) { return wallclock_best; }
 wallclock_t* wallclock_get_first(void) { return wallclock_list; }
 
+int64_t wallclock_unix(void) {
+	wall_time_t now;
+	if (!wallclock_read(&now)) return -1; // no wallclock registered
+	return wall_time_to_unix(now);
+}
+
+// ------------------------------------------------------------------------------------------------
+// Wall Time Conversion
+//
+// Proleptic Gregorian calendar, UTC, no leap seconds
+// Based on Howard Hinnant's days_from_civil / civil_from_days algorithms
+// ------------------------------------------------------------------------------------------------
+
+int64_t wall_time_to_unix(wall_time_t time) {
+	/* Count years from March so the leap day falls at the end of the year */
+	int64_t year = (int64_t) time.year - (time.month <= 2);
+	int64_t era = (year >= 0 ? year : year - 399) / 400;
+	int64_t yoe = year - era * 400;                                    // [0, 399]
+	int64_t mp = time.month > 2 ? time.month - 3 : time.month + 9;     // March = 0
+	int64_t doy = (153 * mp + 2) / 5 + time.day - 1;                   // [0, 365]
+	int64_t doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;               // [0, 146096]
+	int64_t days = era * 146097 + doe - 719468;                        // 719468 = 0000-03-01 to 1970-01-01
+
+	return days * SECONDS_PER_DAY + time.hour * 3600 + time.minute * 60 + time.second;
+}
+
+wall_time_t unix_to_wall_time(int64_t timestamp) {
+	// Clamp to what wall_time_t can represent
+	if (timestamp < UNIX_MIN_WALL_TIME) timestamp = UNIX_MIN_WALL_TIME;
+	if (timestamp > UNIX_MAX_WALL_TIME) timestamp = UNIX_MAX_WALL_TIME;
+
+	// floor for pre-1970 times
+	int64_t days = timestamp / SECONDS_PER_DAY;
+	int64_t secs = timestamp % SECONDS_PER_DAY;
+	if (secs < 0) {
+		secs += SECONDS_PER_DAY;
+		days--;
+	}
+
+	days += 719468;
+	int64_t era = (days >= 0 ? days : days - 146096) / 146097;
+	int64_t doe = days - era * 146097;                                      // [0, 146096]
+	int64_t yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;    // [0, 399]
+	int64_t doy = doe - (365 * yoe + yoe / 4 - yoe / 100);                  // [0, 365]
+	int64_t mp = (5 * doy + 2) / 153;                                       // March = 0
+	int64_t month = mp < 10 ? mp + 3 : mp - 9;
+
+	return (wall_time_t) {
+		.year = (uint16_t) (yoe + era * 400 + (month <= 2)),
+		.month = (uint8_t) month,
+		.day = (uint8_t) (doy - (153 * mp + 2) / 5 + 1),
+		.hour = (uint8_t) (secs / 3600),
+		.minute = (uint8_t) (secs / 60 % 60),
+		.second = (uint8_t) (secs % 60),
+	};
+}
+
 // ------------------------------------------------------------------------------------------------
 // Busy Wait & Uptime
 // ------------------------------------------------------------------------------------------------
@@ -141,11 +198,11 @@ void busy_wait_ns(uint32_t ns) {
 	uint64_t ticks_needed = (uint64_t) (((__uint128_t) ns * best_counter_cache.ticks_per_ns_q32) >> TICK_SCALE_SHIFT);
 	if (ticks_needed == 0) ticks_needed = 1; /* round short waits up to 1 tick */
 
-	uint64_t(*read)(counter_clock_t*) = best_counter_cache.read;
+	uint64_t (*read)(counter_clock_t*) = best_counter_cache.read;
 	counter_clock_t* cs = best_counter_cache.clock;
 
 	uint64_t start = read(cs);
-	while ((read(cs) - start) < ticks_needed) { }
+	while ((read(cs) - start) < ticks_needed) {}
 }
 
 void busy_wait_us(uint32_t us) {
@@ -154,12 +211,12 @@ void busy_wait_us(uint32_t us) {
 	uint64_t ticks_needed = (uint64_t) (((__uint128_t) us * best_counter_cache.ticks_per_us_q32) >> TICK_SCALE_SHIFT);
 	if (ticks_needed == 0) ticks_needed = 1;  // round short waits up to 1 tick
 
-	uint64_t(*read)(counter_clock_t*) = best_counter_cache.read;
+	uint64_t (*read)(counter_clock_t*) = best_counter_cache.read;
 	counter_clock_t* cs = best_counter_cache.clock;
 
 	// Unsigned subtraction handles single wraparound correctly as long as read() is consistent about masking to counter_bits width
 	uint64_t start = read(cs);
-	while ((read(cs) - start) < ticks_needed) { }
+	while ((read(cs) - start) < ticks_needed) {}
 }
 
 
