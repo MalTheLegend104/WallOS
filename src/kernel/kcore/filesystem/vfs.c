@@ -46,6 +46,14 @@ static uint32_t vfs_mount_seq = 0;
 // ------------------------------------------------------------------------------------------------
 // ------------------------------------------------------------------------------------------------
 
+/* Copy `path` into `out`, stripping trailing slashes */
+static void normalize_mount_path(const char* path, char out[VFS_PATH_MAX]) {
+	size_t len = strlen(path);
+	while (len > 1 && path[len - 1] == '/') len--;
+	memcpy(out, path, len);
+	out[len] = '\0';
+}
+
 /**
  * Lightweight sanity check on a caller-supplied path.
  * Returns VFS_OK, VFS_ERR_INVALID, or VFS_ERR_TOOLONG.
@@ -232,6 +240,10 @@ void VFS_Shutdown(void) {
 VFS_Status VFS_Mount(const char* path, WDM_DriveHandle drive, const VFS_FSOps* ops, void* fs_ctx) {
 	VFS_Status st = validate_path(path);
 
+	char norm[VFS_PATH_MAX];
+	normalize_mount_path(path, norm);
+	path = norm;
+
 	if (st != VFS_OK) return st;
 	if (!ops) return VFS_ERR_INVALID;
 
@@ -277,6 +289,10 @@ VFS_Status VFS_Mount(const char* path, WDM_DriveHandle drive, const VFS_FSOps* o
 
 VFS_Status VFS_Unmount(const char* path) {
 	VFS_Status st = validate_path(path);
+
+	char norm[VFS_PATH_MAX];
+	normalize_mount_path(path, norm);
+	path = norm;
 
 	if (st != VFS_OK) return st;
 

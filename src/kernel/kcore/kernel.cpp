@@ -262,7 +262,12 @@ extern "C" {
 
 	void system_poll_start(void);
 	void elf_cli_register(void);
+	ws_error_t atlas_register(void);
+
+	void set_initial_cwd(const char* str);
 }
+
+extern void register_drive_filesystems(void);
 
 void setup_commands() {
 
@@ -345,6 +350,7 @@ void setup_commands() {
 
 	ws_registerCommand(kilo_cmd);
 	elf_cli_register();
+	atlas_register();
 }
 
 void kernel_main(unsigned int magic, multiboot_info* mbt_info) {
@@ -485,9 +491,17 @@ void kernel_main(unsigned int magic, multiboot_info* mbt_info) {
 	// not a huge deal, just dont want to forget it
 
 	WDM_Init();
+	register_drive_filesystems();
+
 	WDM_DriveHandle initrd = initrd_wdm_init(INITRD_FLAG_NONE);
 	if (!initrd) panic_s("initrd: WDM registration failed");
-	filesystem_mount_explicit(initrd, "/initrd", FILESYSTEM_FAT12_16);
+	filesystem_status_t initrd_status = filesystem_mount_explicit(initrd, "/initrd", FILESYSTEM_FAT12_16);
+
+	if (initrd_status != FILESYSTEM_SUCCESS) {
+		printf_serial("[INITRD][ERROR] Failed to mount with reason %u\r\n", initrd_status);
+	} else {
+		set_initial_cwd("/initrd");
+	}
 
 	// register_usb_controller_drivers();
 	usb_init();

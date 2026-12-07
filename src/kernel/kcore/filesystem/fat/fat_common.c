@@ -583,7 +583,7 @@ bool fat_dir_locate_or_reserve_slot(fat_dir_writer_t* w, const uint8_t target_ra
 			}
 
 			uint8_t attributes = raw32[11];
-			if (attributes == FAT_ATTR_LFN) continue; // not a short entry
+			if (attributes & FAT_ATTR_VOLUME_ID) continue; // LFN or volume label
 
 			uint8_t raw11[11];
 			memcpy(raw11, raw32, 11);

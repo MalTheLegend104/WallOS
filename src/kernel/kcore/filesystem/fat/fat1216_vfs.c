@@ -44,7 +44,12 @@ static VFS_Status fat1216_vfs_on_mount(WDM_DriveHandle drive, void* fs_ctx) {
 	vfs_fat1216_ctx_t* ctx = (vfs_fat1216_ctx_t*) fs_ctx;
 	ctx->drive = drive;
 
-	// TODO: This should NOT be hard coded at 512
+	// Anything that has fat12/16 should have a sector size of 512 (or less? but I don't think anything below 512 is valid anyway)
+	// Anything larger probably has enough storage to have FAT32, and I don't really fully support 12/16 anyway
+	WDM_DriveInfo info;
+	if (WDM_GetInfo(drive, &info) != WDM_OK) return VFS_ERR_IO;
+	if (info.sector_size != 512) return VFS_ERR_UNSUPPORTED;
+
 	uint8_t sector[512];
 	WDM_Status status = WDM_Read(drive, 0, 1, sector, WDM_FLAG_NONE);
 	if (status != WDM_OK) {

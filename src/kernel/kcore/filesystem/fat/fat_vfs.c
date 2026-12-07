@@ -1,3 +1,4 @@
+#include <drivers/serial.h>
 #include <filesystem/fat/fat32_vfs.h>
 #include <filesystem/fat/fat_internal.h>
 #include <stdlib.h>
@@ -84,39 +85,86 @@ static void pack_updated_dirent(const fat_resolved_dirent_t* entry, uint32_t new
 	fat_internal_write32(out_raw32, 28, new_size);
 }
 
+static VFS_Status commit_file(vfs_fat32_ctx_t* ctx, vfs_fat32_file_t* f) {
+	if (!f->dirty) return VFS_OK;
+
+	fat32_fsinfo_t* fsinfo = ctx->fsinfo_valid ? &ctx->fsinfo : NULL;
+	uint32_t new_first_cluster = f->entry.first_cluster;
+	if (!fat32_write_file_data(ctx->drive, &ctx->ebr, fsinfo, f->entry.first_cluster, f->buf, f->size, &new_first_cluster)) {
+		return VFS_ERR_IO;
+	}
+	f->entry.first_cluster = new_first_cluster;
+
+	uint16_t now_date, now_time;
+	if (fat_now_dos(&now_date, &now_time)) {
+		f->entry.raw.write_date = now_date;
+		f->entry.raw.write_time = now_time;
+		f->entry.raw.last_access_date = now_date;
+	}
+
+	uint8_t raw32[32];
+	pack_updated_dirent(&f->entry, f->size, raw32);
+	if (!fat32_patch_dirent(ctx->drive, &ctx->ebr, f->parent_cluster, f->entry.raw.name, raw32)) {
+		return VFS_ERR_IO;
+	}
+
+	f->dirty = false;
+	return VFS_OK;
+}
+
 #include <stdio.h>
 static VFS_Status fat32_vfs_on_mount(WDM_DriveHandle drive, void* fs_ctx) {
 	if (!drive || !fs_ctx) return VFS_ERR_INVALID;
 	vfs_fat32_ctx_t* ctx = (vfs_fat32_ctx_t*) fs_ctx;
 	ctx->drive = drive;
 
-	// TODO: This should NOT be hard coded at 512
-	uint8_t sector[512];
-	WDM_Status status = WDM_Read(drive, 0, 1, sector, WDM_FLAG_NONE);
-	if (status != WDM_OK) {
-		// printf("STATUS: %d\n", status);
+	WDM_DriveInfo info;
+	if (WDM_GetInfo(drive, &info) != WDM_OK) return VFS_ERR_IO;
+
+	// Ideally we shouldn't care about sector size, but I want to make sure it's a sane value
+	if (info.sector_size < 512 || info.sector_size > 4096) return VFS_ERR_UNSUPPORTED;
+
+	// One sector is all we need: the boot sector first, then reused for FSInfo
+	uint8_t* sector = kalloc(info.sector_size);
+	if (sector == NULL) return VFS_ERR_IO;
+
+	// Read the boot sector
+	if (WDM_Read(drive, 0, 1, sector, WDM_FLAG_NONE) != WDM_OK) {
+		kfree(sector);
 		return VFS_ERR_IO;
 	}
+
+	// Make sure it's actually FAT32
 	fat_type_t fat_type = get_fat_type(sector);
 	if (fat_type != FAT_TYPE_FAT32) {
-		// printf("FAT TYPE: %d\n", fat_type);
-		return VFS_ERR_IO;
+		kfree(sector);
+		printf_serial("[FAT32 VFS] Attempted to mount %s as FAT32.\r\n", print_fat_type(fat_type));
+		return VFS_ERR_UNSUPPORTED;
 	}
 
 	fill_fat32(sector, &ctx->ebr);
 
+	if (ctx->ebr.bpb.bytes_per_sector != info.sector_size) {
+		kfree(sector);
+		printf_serial("[FAT32 VFS] EBR bytes_per_sector != sector_size.\r\n");
+		return VFS_ERR_INVALID;
+	}
+
+	// FSInfo is optional
+	// A missing or bad one just means we don't use its hints
 	ctx->fsinfo_valid = false;
 	uint16_t fsi = ctx->ebr.fsinfo_sector;
 	if (fsi != 0 && fsi != 0xFFFF) {
-		uint8_t fsi_buf[512];
-		if (WDM_Read(drive, fsi, 1, fsi_buf, WDM_FLAG_NONE) == WDM_OK) {
-			fill_fat32_fsinfo(fsi_buf, &ctx->fsinfo);
+		// boot sector is already parsed, so we can reuse the buffer
+		if (WDM_Read(drive, fsi, 1, sector, WDM_FLAG_NONE) == WDM_OK) {
+			fill_fat32_fsinfo(sector, &ctx->fsinfo);
 			if (ctx->fsinfo.signature == 0x41615252 && ctx->fsinfo.signature2 == 0x61417272 && ctx->fsinfo.trail_signature == 0xAA550000) {
 				ctx->fsinfo_valid = true;
 			}
 		}
 	}
 
+	kfree(sector);
 	return VFS_OK;
 }
 
@@ -126,6 +174,8 @@ static void fat32_vfs_on_unmount(void* fs_ctx) {
 
 	for (int i = 0; i < VFS_FAT32_OPEN_MAX; i++) {
 		if (ctx->files[i].used) {
+			VFS_Status st = commit_file(ctx, &ctx->files[i]);
+			if (st != VFS_OK) printf_serial("[FAT32 VFS] Failed to commit a file on unmount (VFS Error %d)\n", st); // just ignore errors, we need to unmount regardless
 			kfree(ctx->files[i].buf);
 			ctx->files[i].buf = NULL;
 			ctx->files[i].used = false;
@@ -178,6 +228,7 @@ static VFS_Status fat32_vfs_open_file(void* fs_ctx, const char* path, VFS_OpenFl
 	/* Determine in-memory content. */
 	uint8_t* buf = NULL;
 	uint32_t size = 0;
+	uint32_t capacity = 0;
 
 	if (truncate && writable) {
 		// Zero the file on disk
@@ -187,13 +238,17 @@ static VFS_Status fat32_vfs_open_file(void* fs_ctx, const char* path, VFS_OpenFl
 		entry = updated;
 		buf = (uint8_t*) kalloc(1); /* 1-byte sentinel. Size stays 0 */
 		if (!buf) return VFS_ERR_IO;
+		capacity = 1;
 	} else {
 		// Load existing contents.
 		buf = fat32_read_file(ctx->drive, &ctx->ebr, &entry, &size);
 		if (!buf && size != 0) return VFS_ERR_IO;
-		if (!buf) {
+		if (buf) {
+			capacity = size;
+		} else {
 			buf = (uint8_t*) kalloc(1);
 			if (!buf) return VFS_ERR_IO;
+			capacity = 1;
 		}
 	}
 
@@ -202,9 +257,11 @@ static VFS_Status fat32_vfs_open_file(void* fs_ctx, const char* path, VFS_OpenFl
 	f->parent_cluster = parent_cluster_of(ctx, rel);
 	f->flags = flags;
 	f->buf = buf;
+	f->capacity = capacity;
 	f->size = size;
 	f->pos = (flags & VFS_O_APPEND) ? size : 0;
 	f->used = true;
+	f->dirty = false;
 
 	*out_fd = (VFS_FD) slot;
 	return VFS_OK;
@@ -227,11 +284,11 @@ static VFS_Status fat32_vfs_close_file(void* fs_ctx, VFS_FD fd) {
 	vfs_fat32_file_t* f = &ctx->files[fd];
 	if (!f->used) return VFS_ERR_BADF;
 
-	// There is no need to flush, we update on calls to write.
+	VFS_Status st = commit_file(ctx, f);
 	kfree(f->buf);
 	f->buf = NULL;
 	f->used = false;
-	return VFS_OK;
+	return st;
 }
 
 static VFS_Status fat32_vfs_read_file(void* fs_ctx, VFS_FD fd, void* buf, size_t size, size_t* out_read) {
@@ -269,52 +326,37 @@ static VFS_Status fat32_vfs_write_file(void* fs_ctx, VFS_FD fd, const void* buf,
 	uint32_t new_end = f->pos + (uint32_t) size;
 	if (new_end < f->pos || size > UINT32_MAX) return VFS_ERR_OVERFLOW; // u32 wrap
 
-	// Grow in-memory buffer if the write extends past the current size.
-	// We don't have realloc (and really realloc would just be this in wrapper)
+	// Grow in-memory buffer if the write extends past the current size
 	if (new_end > f->size) {
-		uint8_t* nb = (uint8_t*) kalloc(new_end);
-		if (!nb) return VFS_ERR_NOSPACE;
+		if (new_end > f->capacity) {
+			// Grow geometrically so a long run of small writes doesn't copy the whole file each time
+			uint64_t want = (uint64_t) f->capacity * 2;
+			if (want < FAT32_VFS_MIN_CAPACITY) want = FAT32_VFS_MIN_CAPACITY;
+			if (want < new_end) want = new_end;
+			if (want > UINT32_MAX) want = UINT32_MAX;
 
-		// If there's an existing buffer, copy its contents and free it
-		if (f->buf) {
-			memcpy(nb, f->buf, f->size);
-			kfree(f->buf);
+			uint8_t* nb = (uint8_t*) krealloc(f->buf, (size_t) want);
+			if (!nb && want != new_end) {
+				// The doubled size may be past what the allocator can give (8MB)
+				// Fall back to exactly what we need
+				want = new_end;
+				nb = (uint8_t*) krealloc(f->buf, (size_t) want);
+			}
+			if (!nb) return VFS_ERR_NOSPACE; // f->buf is untouched on failure
+
+			f->buf = nb;
+			f->capacity = (uint32_t) want;
 		}
 
-		// Zero everything past the old end.
-		// If the cursor was seeked beyond EOF this is the hole between the old size and the write position, which must read as zeros.
-		memset(nb + f->size, 0, new_end - f->size);
-
-		f->buf = nb;
+		// Only the hole between the old end of file and the write position needs zeroing
+		// Everything from pos to new_end is overwritten
+		if (f->pos > f->size) memset(f->buf + f->size, 0, f->pos - f->size);
 		f->size = new_end;
 	}
 
 	memcpy(f->buf + f->pos, buf, size);
 	f->pos += (uint32_t) size;
-
-	// Write the cluster chain with the full updated buffer.
-	uint32_t new_first_cluster = f->entry.first_cluster;
-	bool ok = fat32_write_file_data(ctx->drive, &ctx->ebr, ctx->fsinfo_valid ? &ctx->fsinfo : NULL, f->entry.first_cluster, f->buf, f->size, &new_first_cluster);
-	if (!ok) return VFS_ERR_IO;
-
-	// Update cached first_cluster in case the chain was reallocated.
-	f->entry.first_cluster = new_first_cluster;
-
-	// Stamp the write time and access date. If the wall clock is unusable, keep the old stamps.
-	uint16_t now_date, now_time;
-	if (fat_now_dos(&now_date, &now_time)) {
-		f->entry.raw.write_date = now_date;
-		f->entry.raw.write_time = now_time;
-		f->entry.raw.last_access_date = now_date;
-	}
-
-	// Patch the directory entry's size (and first_cluster) in place.
-	uint8_t raw32[32];
-	pack_updated_dirent(&f->entry, f->size, raw32);
-
-	if (!fat32_patch_dirent(ctx->drive, &ctx->ebr, f->parent_cluster, f->entry.raw.name, raw32)) {
-		return VFS_ERR_IO;
-	}
+	f->dirty = true;
 
 	*out_written = size;
 	return VFS_OK;
@@ -508,6 +550,13 @@ static VFS_Status fat32_vfs_flush_file(void* fs_ctx, VFS_FD fd) {
 		if (!ctx->files[fd].used) return VFS_ERR_BADF;
 	}
 
+	if (fd >= 0 && fd < VFS_FAT32_OPEN_MAX) {
+		VFS_Status st = commit_file(ctx, &ctx->files[fd]);
+		if (st != VFS_OK) {
+			return st;
+		}
+	}
+
 	// Every write is already pushed to the device (write-through), so this only has to drain the device's own cache.
 	return drive_flush(ctx->drive);
 }
@@ -515,6 +564,16 @@ static VFS_Status fat32_vfs_flush_file(void* fs_ctx, VFS_FD fd) {
 static VFS_Status fat32_vfs_sync(void* fs_ctx) {
 	if (!fs_ctx) return VFS_ERR_INVALID;
 	vfs_fat32_ctx_t* ctx = (vfs_fat32_ctx_t*) fs_ctx;
+
+	for (int i = 0; i < VFS_FAT32_OPEN_MAX; i++) {
+		if (ctx->files[i].used) {
+			VFS_Status st = commit_file(ctx, &ctx->files[i]);
+			if (st != VFS_OK) {
+				return st;
+			}
+		}
+	}
+
 	return drive_flush(ctx->drive);
 }
 
@@ -814,18 +873,16 @@ static VFS_Status fat32_vfs_read_dir(void* fs_ctx, VFS_FD fd, VFS_DirEnt* out_en
 
 static bool fat32_vfs_probe(WDM_DriveHandle drive) {
 	WDM_DriveInfo info;
-	WDM_GetInfo(drive, &info);
-	if (info.sector_size == 0) return false;
+	if (WDM_GetInfo(drive, &info) != WDM_OK) return false;
+	if (info.sector_size < 512) return false;
+
 	uint8_t* sector = kalloc(info.sector_size);
-	WDM_Read(drive, 0, 1, sector, WDM_FLAG_NONE);
+	if (sector == NULL) return false;
 
+	// Make sure we can read the boot sector, and make sure it's FAT32
+	bool ret = WDM_Read(drive, 0, 1, sector, WDM_FLAG_NONE) == WDM_OK && get_fat_type(sector) == FAT_TYPE_FAT32;
 
-	bool ret = false;
-	if (get_fat_type(sector) == FAT_TYPE_FAT32) {
-		ret = true;
-	}
 	kfree(sector);
-
 	return ret;
 }
 

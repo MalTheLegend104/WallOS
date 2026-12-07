@@ -26,10 +26,15 @@ static fs_mount_record_t fs_mounts[FS_MAX_MOUNTS];
 // Small helpers
 // ------------------------------------------------------------------------------------------------
 
-static filesystem_status_t validate_mountpoint(const char* mountpoint) {
-	if (mountpoint == NULL || mountpoint[0] == '\0' || strnlen(mountpoint, VFS_PATH_MAX) >= VFS_PATH_MAX) {
+/**
+ * @brief Validate a mount point and write its canonical form (absolute, no trailing slash, "/" for root) into out.
+ */
+static filesystem_status_t normalize_mountpoint(const char* mountpoint, char out[VFS_PATH_MAX]) {
+	if (mountpoint == NULL || mountpoint[0] != '/' || strnlen(mountpoint, VFS_PATH_MAX) >= VFS_PATH_MAX) {
 		return FILESYSTEM_NO_MOUNTPOINT;
 	}
+
+	if (!filesystem_resolve_path("/", mountpoint, out, VFS_PATH_MAX)) return FILESYSTEM_NO_MOUNTPOINT;
 
 	return FILESYSTEM_SUCCESS;
 }
@@ -224,37 +229,33 @@ filesystem_status_t filesystem_mount(WDM_DriveHandle drive, const char* mountpoi
 	known_fs_types_t type;
 	filesystem_status_t status;
 	const VFS_FSOps* ops;
+	char path[VFS_PATH_MAX];
 
-	status = validate_mountpoint(mountpoint);
+	status = normalize_mountpoint(mountpoint, path);
 	if (status != FILESYSTEM_SUCCESS) return status;
-
 
 	/* Auto-detect. Try every registered driver via probe() and take whichever one claims the drive. */
 	status = filesystem_probe(drive, &type);
 	if (status != FILESYSTEM_SUCCESS) return status;
 
-
 	ops = fs_drivers[type];
 	/* Detected by probe(), but nobody registered a full driver for it. */
 	if (ops == NULL) return FILESYSTEM_UNSUPPORTED_FILESYSTEM;
 
-
-	return mount_core(drive, mountpoint, type, ops);
+	return mount_core(drive, path, type, ops);
 }
 
 filesystem_status_t filesystem_mount_explicit(WDM_DriveHandle drive, const char* mountpoint, known_fs_types_t type) {
 	filesystem_status_t status;
 	const VFS_FSOps* ops;
+	char path[VFS_PATH_MAX];
 
-	status = validate_mountpoint(mountpoint);
+	status = normalize_mountpoint(mountpoint, path);
 	if (status != FILESYSTEM_SUCCESS) return status;
-
 
 	if (!drive_is_valid(drive)) return FILESYSTEM_INVALID_DRIVE;
 
-
 	if ((int) type < 0 || type >= FS_TYPE_COUNT) return FILESYSTEM_INVALID_FILESYSTEM;
-
 
 	ops = fs_drivers[type];
 	if (ops == NULL) return FILESYSTEM_UNSUPPORTED_FILESYSTEM;
@@ -264,21 +265,22 @@ filesystem_status_t filesystem_mount_explicit(WDM_DriveHandle drive, const char*
 	 */
 	if (ops->probe != NULL && !ops->probe(drive)) return FILESYSTEM_NO_FILESYSTEM;
 
-	return mount_core(drive, mountpoint, type, ops);
+	return mount_core(drive, path, type, ops);
 }
 
 filesystem_status_t filesystem_unmount(const char* mountpoint) {
 	fs_mount_record_t* record;
+	filesystem_status_t status;
 	VFS_Status vfs_status;
+	char path[VFS_PATH_MAX];
 
-	if (mountpoint == NULL || mountpoint[0] == '\0') return FILESYSTEM_NO_MOUNTPOINT;
+	status = normalize_mountpoint(mountpoint, path);
+	if (status != FILESYSTEM_SUCCESS) return status;
 
-
-	record = find_mount_record(mountpoint);
+	record = find_mount_record(path);
 	if (record == NULL) return FILESYSTEM_NOT_MOUNTED;
 
-
-	vfs_status = VFS_Unmount(mountpoint);
+	vfs_status = VFS_Unmount(path);
 	if (vfs_status != VFS_OK) {
 		/* Mount stays registered (VFS_ERR_BUSY means fds still open) */
 		return vfs_status_to_filesystem_status(vfs_status);

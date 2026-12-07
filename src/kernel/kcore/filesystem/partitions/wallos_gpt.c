@@ -5,13 +5,13 @@
  * @version
  * @date 7/5/2026
  */
-#include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include <filesystem/partitions/wallos_gpt.h>
-#include <memory/kernel_alloc.h>
 #include <klibc/crc32.h>
+#include <memory/kernel_alloc.h>
 
 /**
  * @brief Read a little-endian 64-bit value out of a buffer.
@@ -20,14 +20,7 @@
  * @return The decoded 64-bit value.
  */
 static inline uint64_t read64_gpt(const uint8_t* buf, const size_t offset) {
-	return (uint64_t) buf[offset] |
-		((uint64_t) buf[offset + 1] << 8) |
-		((uint64_t) buf[offset + 2] << 16) |
-		((uint64_t) buf[offset + 3] << 24) |
-		((uint64_t) buf[offset + 4] << 32) |
-		((uint64_t) buf[offset + 5] << 40) |
-		((uint64_t) buf[offset + 6] << 48) |
-		((uint64_t) buf[offset + 7] << 56);
+	return (uint64_t) buf[offset] | ((uint64_t) buf[offset + 1] << 8) | ((uint64_t) buf[offset + 2] << 16) | ((uint64_t) buf[offset + 3] << 24) | ((uint64_t) buf[offset + 4] << 32) | ((uint64_t) buf[offset + 5] << 40) | ((uint64_t) buf[offset + 6] << 48) | ((uint64_t) buf[offset + 7] << 56);
 }
 
 /**
@@ -37,10 +30,7 @@ static inline uint64_t read64_gpt(const uint8_t* buf, const size_t offset) {
  * @return The decoded 32-bit value.
  */
 static inline uint32_t read32_gpt(const uint8_t* buf, const size_t offset) {
-	return (uint32_t) buf[offset] |
-		((uint32_t) buf[offset + 1] << 8) |
-		((uint32_t) buf[offset + 2] << 16) |
-		((uint32_t) buf[offset + 3] << 24);
+	return (uint32_t) buf[offset] | ((uint32_t) buf[offset + 1] << 8) | ((uint32_t) buf[offset + 2] << 16) | ((uint32_t) buf[offset + 3] << 24);
 }
 
 /**
@@ -50,8 +40,7 @@ static inline uint32_t read32_gpt(const uint8_t* buf, const size_t offset) {
  * @return The decoded 16-bit value.
  */
 static inline uint16_t read16_gpt(const uint8_t* buf, const size_t offset) {
-	return (uint16_t) buf[offset] |
-		((uint16_t) buf[offset + 1] << 8);
+	return (uint16_t) buf[offset] | ((uint16_t) buf[offset + 1] << 8);
 }
 
 /**
@@ -173,7 +162,7 @@ gpt_error_t guid_from_string(uint8_t guid[16], const char* str) {
 	write16_gpt(guid + 6, (uint16_t) data3);
 
 	// Remaining 8 bytes are two dash-separated groups: 2 hex chars + 12 hex chars.
-	static const int byte_offsets[8] = { 19, 21, 24, 26, 28, 30, 32, 34 };
+	static const int byte_offsets[8] = {19, 21, 24, 26, 28, 30, 32, 34};
 	for (int i = 0; i < 8; i++) {
 		if (!hex_byte(str + byte_offsets[i], &guid[8 + i])) return GPT_BAD_PARAM;
 	}
@@ -196,9 +185,7 @@ void guid_to_string(const uint8_t guid[16], char* out) {
 	uint16_t data3 = read16_gpt(guid, 6);
 
 	// Yes this is awful, just trust that it's correct
-	snprintf(out, 37,
-		"%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X",
-		data1, data2, data3, guid[8], guid[9], guid[10], guid[11], guid[12], guid[13], guid[14], guid[15]);
+	snprintf(out, 37, "%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X", data1, data2, data3, guid[8], guid[9], guid[10], guid[11], guid[12], guid[13], guid[14], guid[15]);
 }
 
 /**
@@ -207,7 +194,7 @@ void guid_to_string(const uint8_t guid[16], char* out) {
  * @return true if every byte is zero.
  */
 static inline bool guid_is_null(const uint8_t guid[16]) {
-	static const uint8_t zero_guid[16] = { 0 };
+	static const uint8_t zero_guid[16] = {0};
 	return memcmp(guid, zero_guid, 16) == 0;
 }
 
@@ -482,7 +469,10 @@ static gpt_error_t gpt_write_partition_array(WDM_DriveHandle drive, const gpt_pa
 	uint8_t* write_buf = array_buf;
 	if (padded_size != array_size) {
 		write_buf = (uint8_t*) kcalloc(1, (size_t) padded_size);
-		if (!write_buf) { kfree(array_buf); return GPT_OUT_OF_MEMORY; }
+		if (!write_buf) {
+			kfree(array_buf);
+			return GPT_OUT_OF_MEMORY;
+		}
 		memcpy(write_buf, array_buf, (size_t) array_size);
 		kfree(array_buf);
 	}
@@ -508,11 +498,17 @@ gpt_error_t gpt_write(WDM_DriveHandle drive, const gpt_partition_table_t* primar
 
 	// PMBR is always LBA 0
 	write_mbr(&primary->protective_mbr, sector_buf, drive_info.sector_size);
-	if (WDM_Write(drive, 0, 1, sector_buf, io_flags) != WDM_OK) { result = GPT_IO_ERROR; goto cleanup; }
+	if (WDM_Write(drive, 0, 1, sector_buf, io_flags) != WDM_OK) {
+		result = GPT_IO_ERROR;
+		goto cleanup;
+	}
 
 	// Header & array
 	write_gpt_header(&primary->header, sector_buf, drive_info.sector_size);
-	if (WDM_Write(drive, primary->header.header_lba, 1, sector_buf, io_flags) != WDM_OK) { result = GPT_IO_ERROR; goto cleanup; }
+	if (WDM_Write(drive, primary->header.header_lba, 1, sector_buf, io_flags) != WDM_OK) {
+		result = GPT_IO_ERROR;
+		goto cleanup;
+	}
 
 	result = gpt_write_partition_array(drive, primary, &drive_info, io_flags);
 	if (result != GPT_NO_ERROR) goto cleanup;
@@ -520,7 +516,10 @@ gpt_error_t gpt_write(WDM_DriveHandle drive, const gpt_partition_table_t* primar
 	// Backup header + partition array
 	if (backup) {
 		write_gpt_header(&backup->header, sector_buf, drive_info.sector_size);
-		if (WDM_Write(drive, backup->header.header_lba, 1, sector_buf, io_flags) != WDM_OK) { result = GPT_IO_ERROR; goto cleanup; }
+		if (WDM_Write(drive, backup->header.header_lba, 1, sector_buf, io_flags) != WDM_OK) {
+			result = GPT_IO_ERROR;
+			goto cleanup;
+		}
 
 		result = gpt_write_partition_array(drive, backup, &drive_info, io_flags);
 		if (result != GPT_NO_ERROR) goto cleanup;
@@ -563,7 +562,7 @@ gpt_error_t parse_gpt(WDM_DriveHandle drive, uint8_t* buf, const size_t size, gp
 	if (memcmp(buf, "EFI PART", 8) != 0) return GPT_INVALID_SIGNATURE;
 	// Validate the header size
 	if ((gpt->header.header_size < 92 || gpt->header.header_size > 512) && !(flags & GPT_ALLOW_MALFORMED_TABLE)) return GPT_BAD_HEADER;
-	// Protect against reading out of bounds of our allocated buffer 
+	// Protect against reading out of bounds of our allocated buffer
 	if (gpt->header.header_size > size) return GPT_BAD_HEADER;
 
 	if (!(flags & GPT_SKIP_CRC_CHECKS)) {
@@ -598,7 +597,7 @@ gpt_error_t parse_gpt(WDM_DriveHandle drive, uint8_t* buf, const size_t size, gp
 	uint32_t total_sectors = (total_entries_size + drive_info.sector_size - 1) / drive_info.sector_size;
 	// This is used at the very end for our return status.
 	gpt_error_t cleanup_error = GPT_NO_ERROR;
-	static const uint8_t zero_guid[16] = { 0 };
+	static const uint8_t zero_guid[16] = {0};
 	uint32_t entry = 0;
 	uint32_t used_entries = 0;
 
@@ -719,6 +718,7 @@ uint32_t validate_gpt(const gpt_partition_table_t* gpt) {
 	if (gpt->entries) {
 		for (uint32_t i = 0; i < gpt->num_entries; i++) {
 			const gpt_partition_entry_t* e = &gpt->entries[i];
+			if (guid_is_null(e->partition_type_guid)) continue;
 
 			if (e->first_lba > e->last_lba) result |= GPT_VALIDATION_ENTRY_LBA_INVERTED;
 
@@ -768,17 +768,17 @@ void print_gpt_validation_result(uint32_t result) {
 	}
 
 	printf("=== GPT Validation Issues ===\n");
-	if (result & GPT_VALIDATION_BAD_REVISION)           printf("- GPT revision is not 0x00010000\n");
-	if (result & GPT_VALIDATION_RESERVED_NONZERO)       printf("- Header reserved field is non-zero\n");
-	if (result & GPT_VALIDATION_HEADER_LBA_MISMATCH)    printf("- header_lba doesn't match the LBA it was read from\n");
-	if (result & GPT_VALIDATION_USABLE_RANGE_INVERTED)  printf("- first_usable_lba is greater than last_usable_lba\n");
-	if (result & GPT_VALIDATION_NULL_DISK_GUID)         printf("- Disk GUID is all zero\n");
+	if (result & GPT_VALIDATION_BAD_REVISION) printf("- GPT revision is not 0x00010000\n");
+	if (result & GPT_VALIDATION_RESERVED_NONZERO) printf("- Header reserved field is non-zero\n");
+	if (result & GPT_VALIDATION_HEADER_LBA_MISMATCH) printf("- header_lba doesn't match the LBA it was read from\n");
+	if (result & GPT_VALIDATION_USABLE_RANGE_INVERTED) printf("- first_usable_lba is greater than last_usable_lba\n");
+	if (result & GPT_VALIDATION_NULL_DISK_GUID) printf("- Disk GUID is all zero\n");
 	if (result & GPT_VALIDATION_ALT_HEADER_LBA_INVALID) printf("- alt_header_lba is zero or matches header_lba\n");
-	if (result & GPT_VALIDATION_ENTRY_SIZE_NOT_POW2)    printf("- partition_entry_size isn't a power-of-two multiple of 128\n");
-	if (result & GPT_VALIDATION_ENTRY_OUT_OF_RANGE)     printf("- One or more entries fall outside the usable LBA range\n");
-	if (result & GPT_VALIDATION_ENTRY_LBA_INVERTED)     printf("- One or more entries have first_lba > last_lba\n");
-	if (result & GPT_VALIDATION_DUPLICATE_GUID)         printf("- Duplicate unique_partition_guid found across entries\n");
-	if (result & GPT_VALIDATION_ENTRY_OVERLAP)          printf("- Two or more entries have overlapping LBA ranges\n");
+	if (result & GPT_VALIDATION_ENTRY_SIZE_NOT_POW2) printf("- partition_entry_size isn't a power-of-two multiple of 128\n");
+	if (result & GPT_VALIDATION_ENTRY_OUT_OF_RANGE) printf("- One or more entries fall outside the usable LBA range\n");
+	if (result & GPT_VALIDATION_ENTRY_LBA_INVERTED) printf("- One or more entries have first_lba > last_lba\n");
+	if (result & GPT_VALIDATION_DUPLICATE_GUID) printf("- Duplicate unique_partition_guid found across entries\n");
+	if (result & GPT_VALIDATION_ENTRY_OVERLAP) printf("- Two or more entries have overlapping LBA ranges\n");
 }
 
 

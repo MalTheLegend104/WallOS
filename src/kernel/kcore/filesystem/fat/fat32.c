@@ -87,11 +87,16 @@ uint32_t fat32_get_fat_entry(WDM_DriveHandle drive, const fat32_ebr_t* fat32, ui
 	uint32_t fat_sector = fat_start_sector + (fat_offset / fat32->bpb.bytes_per_sector);
 	uint32_t entry_offset = fat_offset % fat32->bpb.bytes_per_sector;
 
-	uint8_t sector[512];
-	WDM_Read(drive, fat_sector, 1, sector, WDM_FLAG_NONE);
+	uint8_t* sector = kalloc(fat32->bpb.bytes_per_sector);
+	if (!sector) return 0;
 
-	uint32_t entry = fat_internal_read32(sector, entry_offset);
-	return entry & 0x0FFFFFFF;
+	uint32_t entry = 0;
+	if (WDM_Read(drive, fat_sector, 1, sector, WDM_FLAG_NONE) == WDM_OK) {
+		entry = fat_internal_read32(sector, entry_offset) & 0x0FFFFFFF;
+	}
+
+	kfree(sector);
+	return entry;
 }
 
 bool fat32_list_directory(WDM_DriveHandle drive, const fat32_ebr_t* fat32, uint32_t dir_cluster, fat_dirent_list_t* out_list) {
@@ -456,8 +461,8 @@ bool fat32_write_fsinfo(WDM_DriveHandle drive, const fat32_ebr_t* fat32, const f
 
 	if (fsinfo_sector == 0) return false;
 
-	uint8_t sector[512];
-	memset(sector, 0, sizeof(sector));
+	uint8_t* sector = kcalloc(1, fat32->bpb.bytes_per_sector);
+	if (!sector) return false;
 
 	fat_internal_write32(sector, 0, fsinfo->signature);
 	fat_internal_write32(sector, 484, fsinfo->signature2);
@@ -465,7 +470,20 @@ bool fat32_write_fsinfo(WDM_DriveHandle drive, const fat32_ebr_t* fat32, const f
 	fat_internal_write32(sector, 492, fsinfo->search_cluster_num);
 	fat_internal_write32(sector, 508, fsinfo->trail_signature);
 
-	return WDM_Write(drive, fsinfo_sector, 1, sector, WDM_FLAG_NONE) == WDM_OK;
+	bool ok = WDM_Write(drive, fsinfo_sector, 1, sector, WDM_FLAG_NONE) == WDM_OK;
+	kfree(sector);
+	return ok;
+}
+
+/* One past the highest valid cluster number (data clusters are numbered from 2) */
+static uint32_t fat32_cluster_limit(const fat32_ebr_t* fat32) {
+	if (fat32->bpb.sectors_per_cluster == 0) return 0;
+
+	uint32_t total = fat32->bpb.sectors ? fat32->bpb.sectors : fat32->bpb.large_sector_count;
+	uint64_t data_start = fat32->bpb.reserved_sectors + (uint64_t) fat32->bpb.fat_allcation_tables * fat32->sectors_per_fat;
+	if (total <= data_start) return 0;
+
+	return (uint32_t) ((total - data_start) / fat32->bpb.sectors_per_cluster) + 2;
 }
 
 bool fat32_find_free_cluster(WDM_DriveHandle drive, const fat32_ebr_t* fat32, uint32_t start_hint, uint32_t* out_cluster) {
@@ -479,7 +497,10 @@ bool fat32_find_free_cluster(WDM_DriveHandle drive, const fat32_ebr_t* fat32, ui
 
 	uint32_t entries_per_sector = bps / 4;
 	if (entries_per_sector == 0) return false;
+
 	uint32_t max_entries = fat32->sectors_per_fat * entries_per_sector;
+	uint32_t limit = fat32_cluster_limit(fat32);
+	if (limit < max_entries) max_entries = limit;
 	if (max_entries <= 2) return false;
 
 	uint32_t cluster = (start_hint >= 2 && start_hint < max_entries) ? start_hint : 2;
@@ -1058,7 +1079,7 @@ bool fat32_write_dir_entry(WDM_DriveHandle drive, const fat32_ebr_t* fat32, fat3
 				}
 
 				// LFN Entry, we skip
-				if ((slot[11] & FAT_ATTR_LFN) == FAT_ATTR_LFN) continue;
+				if (first != FAT_DIRENT_FREE_MARKER && (slot[11] & FAT_ATTR_VOLUME_ID)) continue;
 
 				// Deleted slot. This is a candidate, but keep scanning for name match.
 				if (first == FAT_DIRENT_FREE_MARKER) {
@@ -1179,6 +1200,12 @@ bool fat32_unlink_entry(WDM_DriveHandle drive, const fat32_ebr_t* fat32, uint32_
 					lfn_slots[lfn_count].offset = off;
 					lfn_count++;
 				}
+				continue;
+			}
+
+			// volume label is never a match
+			if (slot[11] & FAT_ATTR_VOLUME_ID) {
+				lfn_count = 0;
 				continue;
 			}
 
@@ -1330,7 +1357,7 @@ bool fat32_patch_dirent(WDM_DriveHandle drive, const fat32_ebr_t* fat32, uint32_
 
 				if (slot[0] == FAT_DIRENT_END_MARKER) goto done; /* End of dir marker. */
 				if (slot[0] == FAT_DIRENT_FREE_MARKER) continue; /* Deleted entry */
-				if ((slot[11] & FAT_ATTR_LFN) == FAT_ATTR_LFN) continue; /* LFN entry */
+				if (slot[11] & FAT_ATTR_VOLUME_ID) continue; /* LFN or volume label */
 
 				/* Exactly compare raw bytes - do not perform E5 un-escaping translation here! */
 				uint8_t cmp_name[11];

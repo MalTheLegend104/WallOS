@@ -12,6 +12,10 @@ extern "C" {
 /** Maximum simultaneously open files *and* directories (each). */
 #define VFS_FAT32_OPEN_MAX 32
 #endif
+
+// Minimum capacity for the buffer used for writing/reading
+#define FAT32_VFS_MIN_CAPACITY (32 * 1024)
+
 	/* Per file state */
 	typedef struct {
 		bool used;
@@ -19,8 +23,10 @@ extern "C" {
 		fat_resolved_dirent_t entry;  //<  Resolved dirent at open time.
 		uint32_t parent_cluster;      //<  Starting cluster of the parent dir.
 		uint8_t* buf;                 //<  In-memory file contents (malloc'd).
+		uint32_t capacity;            //< bytes allocated in buf (>= size)
 		uint32_t size;                //<  Current logical file size in bytes.
 		uint32_t pos;                 //<  Read/write cursor.
+		bool dirty;
 	} vfs_fat32_file_t;
 
 	/* Per-open-directory state */

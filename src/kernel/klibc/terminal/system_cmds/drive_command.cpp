@@ -25,7 +25,7 @@
 /* Registers all the filesystems with the generic filesystem layer.
  * This probably shouldn't be here, but meh, I'll deal with that later.
  */
-static void register_drive_filesystems(void) {
+void register_drive_filesystems(void) {
 	filesystem_register(FILESYSTEM_FAT12_16, &vfs_fat1216_ops);
 	filesystem_register(FILESYSTEM_FAT32, &vfs_fat32_ops);
 	filesystem_register(FILESYSTEM_ISO9660, &iso9660_vfs_ops);
@@ -1213,4 +1213,10 @@ extern "C" void register_drive_commands(void) {
 	ws_registerCommand(touch_command);
 	ws_registerCommand(write_command);
 	register_drive_diag_commands();
+}
+
+extern "C" void set_initial_cwd(const char* str) {
+	strncpy(cwd, str, sizeof(cwd) - 1);
+	cwd[sizeof(cwd) - 1] = '\0';
+	update_terminal_prefix();
 }

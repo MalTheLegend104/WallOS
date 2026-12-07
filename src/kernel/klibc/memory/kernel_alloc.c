@@ -10,6 +10,7 @@
 #include <drivers/serial.h>
 #include <klibc/kprint.h>
 #include <memory/kernel_alloc.h>
+#include <memory/physical_mem.h>
 #include <memory/virtual_mem.h>
 
 #include <memory/spinlock.h>
@@ -19,6 +20,8 @@ spinlock_t* memlock;
 // This is what that resolves to.
 #define DMA_MAP_FLAGS_DEFAULT (BIT_SIZE | BIT_WRITE | BIT_PRESENT)
 
+// Mapping flags for allocations too big for the slabs
+#define LARGE_MAP_FLAGS (BIT_WRITE | BIT_PRESENT)
 
 #define SET_BIT(bitlist_entry, bit)   (bitlist_entry = bitlist_entry | (1 << (8 - bit)))
 #define CLEAR_BIT(bitlist_entry, bit) (bitlist_entry = bitlist_entry & ~(1 << (8 - bit)))
@@ -39,6 +42,10 @@ spinlock_t* memlock;
  * If it doesn't, and the requested size is more than 1 byte, it'll add a single byte to the requested amount and redo the search.
  * This reduces the overhead of the header, and results in less wasted memory.
  * There will still be fragmentation, but it will likely outweigh the 250kb overhead of the 1 byte chunk.
+ *
+ * Requests too large for a single slab bypass the slabs entirely.
+ * They get their own physically contiguous 4KB pages (pmm_alloc_contiguous), mapped through the VMM, and are tracked in large_head so kfree()/krealloc() can find them again.
+ * The PMM can't hand out more than 2^(MAX_ORDER - 1) contiguous pages (8MB)
  */
 
 typedef enum {
@@ -95,14 +102,27 @@ allocated_span_t* last_span;
 
 slab_header_t* dma_slab_head = NULL;
 
-// Forward declarations: kalloc_dma()/kfree_dma() reuse the same bitlist/span
-// helpers as kalloc()/kfree(), but those are defined further down the file.
+/* Large allocation tracking */
+
+typedef struct large_alloc_t {
+	uintptr_t virt; // Virtual address handed to the caller
+	uintptr_t phys; // Physical base of the backing 2MB pages
+	size_t size; // Bytes the caller asked for
+	size_t mapped_len; // Bytes actually mapped (size rounded up to 4KB)
+	struct large_alloc_t* next;
+} large_alloc_t;
+
+static large_alloc_t* large_head = NULL;
+
 static void setChunkUsed(slab_header_t* header, size_t chunk);
 static void setChunkFree(slab_header_t* header, size_t chunk);
 static allocated_span_t* allocateSpan(void);
-static void addSpan(uintptr_t ptr, size_t count);
+static bool addSpan(uintptr_t ptr, size_t count);
 static allocated_span_t* findSpan(uintptr_t ptr);
 static void removeSpan(allocated_span_t* span);
+static void* claim_chunks(slab_header_t* header, size_t amount);
+static bool slab_free_locked(void* ptr);
+static void* slab_alloc_locked(size_t bytes);
 
 static uint64_t calculatePadding(uint64_t bitlist_size, uint64_t chunksize) {
 	return PAGE_2MB_SIZE - sizeof(slab_header_t) - bitlist_size - (bitlist_size * chunksize * 8);
@@ -120,6 +140,14 @@ static uint64_t calculateBitlistSize(uint64_t chunksize) {
 	return p / divisor;
 }
 
+/**
+ * @brief The biggest request a single slab can ever satisfy.
+ *
+ * A slab loses space to its header and bitlist, so it can never hold a full 2MB.
+ * Only the 4096 byte class matters, every smaller class only serves requests that fit in one chunk (or a few)
+ * Anything bigger than this will never be found by the slab search, no matter how many slabs we create.
+ */
+static size_t slab_max_alloc_bytes(void) { return (size_t) calculateBitlistSize(PAGE_ENTRY) * 8 * PAGE_ENTRY; }
 
 // Prints debug information about the slab.
 void printSlabInfo(slab_header_t* info, uintptr_t base, size_t bls, size_t padding) {
@@ -131,8 +159,10 @@ void printSlabInfo(slab_header_t* info, uintptr_t base, size_t bls, size_t paddi
 	printf("\tPADDING: %llu\n", padding);
 }
 
-static void createSpanList(void) {
+static bool createSpanList(void) {
 	uintptr_t base = vmm_alloc_direct();
+	if (!base) return false;
+
 	slab_header_t* header = (slab_header_t*) base;
 	header->object_size = sizeof(allocated_span_t);
 	header->next_slab = NULL;
@@ -140,7 +170,6 @@ static void createSpanList(void) {
 	uint64_t bls = calculateBitlistSize(sizeof(allocated_span_t));
 	header->chunk_count = bls * 8;
 	// Set all entries in the bitlist to zero.
-	// memset((header + sizeof(header)), 0, bls);
 	memset((uint8_t*) header + sizeof(slab_header_t), 0, bls);
 
 	// Calculate the base
@@ -156,16 +185,19 @@ static void createSpanList(void) {
 		span_slab_end->next_slab = header;
 	}
 	span_slab_end = header;
+	return true;
 }
 
 /**
  * @brief Creates a slab of object_size byte chunks.
  *
  * @param object_size Amount of bytes per chunk.
+ * @return false if we couldn't get memory for the slab.
  */
-static void initSlab(uint64_t object_size) {
-	// printf_serial("[KALLOC] initSlab called with obj_size: 0x%llx\r\n", object_size);
+static bool initSlab(uint64_t object_size) {
 	uintptr_t base = vmm_alloc_direct();
+	if (!base) return false;
+
 	slab_header_t* header = (slab_header_t*) base;
 	header->object_size = object_size;
 	header->next_slab = NULL;
@@ -173,7 +205,6 @@ static void initSlab(uint64_t object_size) {
 	uint64_t bls = calculateBitlistSize(object_size);
 	header->chunk_count = bls * 8;
 	// Set all entries in the bitlist to zero.
-	// memset((header + sizeof(header)), 0, bls);
 	memset((uint8_t*) header + sizeof(slab_header_t), 0, bls);
 
 	// Calculate the base
@@ -190,10 +221,8 @@ static void initSlab(uint64_t object_size) {
 	}
 	last_slab = header;
 
-	// printSlabInfo(header, base, bls, padding);
+	return true;
 }
-
-#include <memory/physical_mem.h>
 
 /**
  * @brief Initializes a new 2MB DMA slab of object_size byte chunks
@@ -243,6 +272,147 @@ static size_t dma_align_bytes_from_flags(uint32_t flags) {
 	}
 }
 
+/** Smallest size class that fits `bytes` */
+static size_t object_size_for(size_t bytes) {
+	if (bytes <= 2) return WORD;
+	if (bytes <= 4) return DWORD;
+	if (bytes <= 8) return QWORD;
+	if (bytes <= 16) return OWORD;
+	if (bytes <= 32) return SIZE_32;
+	if (bytes <= 64) return SIZE_64;
+	if (bytes <= 128) return SIZE_128;
+	if (bytes <= 256) return SIZE_256;
+	return PAGE_ENTRY;
+}
+
+/**
+ * @brief Finds requested amount of consecutive free chunks in a slab and marks them used.
+ *
+ * Multi-chunk allocations get an allocated_span_t so kfree() knows how many chunks to release.
+ * If we can't get a span, the chunks are released again and NULL is returned.
+ *
+ * @return Pointer to the first chunk, or NULL if this slab has no room.
+ */
+static void* claim_chunks(slab_header_t* header, size_t amount) {
+	size_t consecutive_chunks = 0;
+	size_t start_chunk = 0;
+
+	// Iterate through all chunks linearly
+	for (size_t chunk = 1; chunk <= header->chunk_count; chunk++) {
+		size_t byte_idx = (chunk - 1) / 8;
+		size_t bit_idx = ((chunk - 1) % 8) + 1;
+
+		if (!GET_BIT(BITLIST_BASE(header)[byte_idx], bit_idx)) {
+			if (consecutive_chunks == 0) start_chunk = chunk;
+
+			consecutive_chunks++;
+
+			if (consecutive_chunks == amount) {
+				// Found enough consecutive chunks
+				for (size_t k = 0; k < amount; k++) setChunkUsed(header, start_chunk + k);
+
+				uintptr_t ptr = header->chunk_base + ((start_chunk - 1) * header->object_size);
+				if (amount > 1 && !addSpan(ptr, amount)) {
+					for (size_t k = 0; k < amount; k++) setChunkFree(header, start_chunk + k);
+					return NULL;
+				}
+				return (void*) ptr;
+			}
+		} else {
+			consecutive_chunks = 0;
+		}
+	}
+	return NULL;
+}
+
+/** True if ptr lies inside one of the DMA slabs. Caller holds memlock. */
+static bool is_dma_ptr_locked(const void* ptr) {
+	slab_header_t* h = dma_slab_head;
+	while (h != NULL) {
+		if ((uintptr_t) ptr > (uintptr_t) h && (uintptr_t) ptr < (uintptr_t) h + PAGE_2MB_SIZE) return true;
+		h = h->next_slab;
+	}
+	return false;
+}
+
+// ------------------------------------------------------------------------------------------------
+// Large allocations
+// ------------------------------------------------------------------------------------------------
+
+/** Removes and returns the tracking node for ptr, or NULL if ptr isn't a large allocation. Caller holds memlock. */
+static large_alloc_t* large_unlink_locked(uintptr_t ptr) {
+	large_alloc_t** pp = &large_head;
+	while (*pp != NULL) {
+		if ((*pp)->virt == ptr) {
+			large_alloc_t* node = *pp;
+			*pp = node->next;
+			return node;
+		}
+		pp = &(*pp)->next;
+	}
+	return NULL;
+}
+
+/** Finds the tracking node for ptr without removing it. Caller holds memlock. */
+static large_alloc_t* large_find_locked(uintptr_t ptr) {
+	for (large_alloc_t* n = large_head; n != NULL; n = n->next) {
+		if (n->virt == ptr) return n;
+	}
+	return NULL;
+}
+
+/** Undoes the mapping and physical allocation of a large allocation. Called without memlock held, there's no reason to keep it through an unmap. */
+static void large_teardown(uintptr_t virt, uintptr_t phys, size_t mapped_len) {
+	unmapKernelLocation(virt, mapped_len);
+	pmm_free_contiguous(phys, mapped_len / PAGE_4KB_SIZE);
+}
+
+static void* large_alloc(size_t bytes) {
+	if (bytes > SIZE_MAX - PAGE_4KB_SIZE) return NULL;
+
+	size_t pages = (bytes + PAGE_4KB_SIZE - 1) / PAGE_4KB_SIZE;
+	size_t mapped_len = pages * PAGE_4KB_SIZE;
+
+	printf_serial("[KALLOC] Large allocation. Bytes: 0x%llx (%llu 4KB pages)\r\n", (uint64_t) bytes, (uint64_t) pages);
+
+	// The PMM and VMM do their own locking, so there's no reason to hold memlock while talking to them
+	uintptr_t phys = pmm_alloc_contiguous(pages);
+	if (!phys) {
+		printf_serial("[KALLOC] Large allocation failed: no %llu byte contiguous physical block available (PMM max is 8MB).\r\n", (uint64_t) mapped_len);
+		return NULL;
+	}
+
+	uintptr_t virt = mapKernelLocationWithFlags(phys, mapped_len, LARGE_MAP_FLAGS);
+	if (!virt) {
+		printf_serial("[KALLOC] Large allocation failed: couldn't map %llu bytes.\r\n", (uint64_t) mapped_len);
+		pmm_free_contiguous(phys, pages);
+		return NULL;
+	}
+
+	spinlock_lock(memlock);
+	large_alloc_t* node = (large_alloc_t*) slab_alloc_locked(sizeof(large_alloc_t));
+	if (node != NULL) {
+		node->virt = virt;
+		node->phys = phys;
+		node->size = bytes;
+		node->mapped_len = mapped_len;
+		node->next = large_head;
+		large_head = node;
+	}
+	spinlock_unlock(memlock);
+
+	if (node == NULL) {
+		printf_serial("[KALLOC] Large allocation failed: couldn't allocate tracking node.\r\n");
+		large_teardown(virt, phys, mapped_len);
+		return NULL;
+	}
+
+	return (void*) virt;
+}
+
+// ------------------------------------------------------------------------------------------------
+// DMA
+// ------------------------------------------------------------------------------------------------
 
 /**
  * @brief Allocates DMA-capable memory
@@ -252,29 +422,21 @@ static size_t dma_align_bytes_from_flags(uint32_t flags) {
  * @param map_flags Page-table flags to map the backing pages with.
  *                  Pass 0 to get the default present/writable/cached kernel mapping.
  * @param phys_out If non-NULL, receives the physical address backing the returned pointer.
+ * @return Pointer to the memory, or NULL on failure. DMA memory has no large-allocation path, so anything over slab_max_alloc_bytes() fails.
  */
 void* kalloc_dma(size_t bytes, uint32_t flags, uint64_t map_flags, uintptr_t* phys_out) {
-	spinlock_lock(memlock);
+	// A 0-byte request would make amount_of_objects 0, which the chunk search can never satisfy.
+	if (bytes == 0) bytes = 1;
 
-	if (bytes > PAGE_2MB_SIZE) {
+	if (bytes > slab_max_alloc_bytes()) {
 		printf_serial("[KALLOC_DMA] Requested DMA size of %llu bytes (0x%llx). Too large for current allocator...\r\n", bytes, bytes);
-		spinlock_unlock(memlock);
 		return NULL;
 	}
 
 	uint32_t zone = flags & DMA_ZONE_MASK;
 	uint64_t resolved_map_flags = map_flags ? map_flags : DMA_MAP_FLAGS_DEFAULT;
 
-	size_t object_size;
-	if (bytes <= 2) object_size = WORD;
-	else if (bytes <= 4) object_size = DWORD;
-	else if (bytes <= 8) object_size = QWORD;
-	else if (bytes <= 16) object_size = OWORD;
-	else if (bytes <= 32) object_size = SIZE_32;
-	else if (bytes <= 64) object_size = SIZE_64;
-	else if (bytes <= 128) object_size = SIZE_128;
-	else if (bytes <= 256) object_size = SIZE_256;
-	else object_size = PAGE_ENTRY;
+	size_t object_size = object_size_for(bytes);
 
 	// This ensures that objects that need certain alignments can request it, even if their object is smaller than the alignment required
 	size_t align_bytes = dma_align_bytes_from_flags(flags);
@@ -284,75 +446,48 @@ void* kalloc_dma(size_t bytes, uint32_t flags, uint64_t map_flags, uintptr_t* ph
 
 	size_t amount_of_objects = (bytes + object_size - 1) / object_size;
 
-	slab_header_t* header = dma_slab_head;
-	while (header != NULL) {
-		if (header->object_size != object_size || header->dma_zone != zone || header->map_flags != resolved_map_flags) {
-			header = header->next_slab;
-			continue;
+	spinlock_lock(memlock);
+
+	// We do two passes.
+	// First we search the existing slabs, and if nothing fits make one new slab and search again.
+	// A fresh slab always has room for a request that passed the size check above, so no point in more passes
+	for (int attempt = 0; attempt < 2; attempt++) {
+		for (slab_header_t* header = dma_slab_head; header != NULL; header = header->next_slab) {
+			if (header->object_size != object_size || header->dma_zone != zone || header->map_flags != resolved_map_flags) continue;
+
+			void* ptr = claim_chunks(header, amount_of_objects);
+			if (ptr == NULL) continue;
+
+			uintptr_t virt = (uintptr_t) ptr;
+
+			// DMA memory should be zeroed by default to prevent hardware from reading garbage/old descriptor data.
+			// Callers that will fully overwrite the chunk anyway can opt out with DMA_NO_ZERO.
+			if (!(flags & DMA_NO_ZERO)) memset(ptr, 0, amount_of_objects * object_size);
+
+			if (phys_out) *phys_out = header->phys_base + (virt - (uintptr_t) header);
+
+			spinlock_unlock(memlock);
+			return ptr;
 		}
 
-		size_t consecutive_chunks = 0;
-		size_t start_chunk = 0;
-
-		for (size_t chunk = 1; chunk <= header->chunk_count; chunk++) {
-			size_t byte_idx = (chunk - 1) / 8;
-			size_t bit_idx = ((chunk - 1) % 8) + 1;
-
-			if (!GET_BIT(BITLIST_BASE(header)[byte_idx], bit_idx)) {
-				if (consecutive_chunks == 0) {
-					start_chunk = chunk;
-				}
-				consecutive_chunks++;
-
-				if (consecutive_chunks == amount_of_objects) {
-					for (size_t k = 0; k < amount_of_objects; k++) {
-						setChunkUsed(header, start_chunk + k);
-					}
-
-					uintptr_t virt = header->chunk_base + ((start_chunk - 1) * object_size);
-					if (amount_of_objects > 1) {
-						addSpan(virt, amount_of_objects);
-					}
-
-					// DMA memory should be zeroed by default to prevent hardware from reading garbage/old descriptor data.
-					// Callers that will fully overwrite the chunk anyway can opt out with DMA_NO_ZERO.
-					if (!(flags & DMA_NO_ZERO)) {
-						memset((void*) virt, 0, amount_of_objects * object_size);
-					}
-
-					if (phys_out) {
-						*phys_out = header->phys_base + (virt - (uintptr_t) header);
-					}
-
-					spinlock_unlock(memlock);
-					return (void*) virt;
-				}
-			} else {
-				consecutive_chunks = 0;
+		if (attempt == 0) {
+			// No existing DMA slab had room (or matched this zone/mapping)
+			printf_serial("[KALLOC_DMA] Allocating new DMA slab (zone: 0x%x, obj_size: %llu, map_flags: 0x%llx)\r\n", zone, (uint64_t) object_size, resolved_map_flags);
+			slab_header_t* new_slab = initSlabDMA(object_size, zone, resolved_map_flags);
+			if (!new_slab) {
+				printf_serial("[KALLOC_DMA] FATAL: Out of physical memory for zone 0x%x!\r\n", zone);
+				spinlock_unlock(memlock);
+				return NULL;
 			}
+
+			new_slab->next_slab = dma_slab_head;
+			dma_slab_head = new_slab;
 		}
-
-		header = header->next_slab;
 	}
-
-	// No existing DMA slab had room (or matched this zone/mapping)
-	printf_serial("[KALLOC_DMA] Allocating new DMA slab (zone: 0x%x, obj_size: %llu, map_flags: 0x%llx)\r\n", zone, (uint64_t) object_size, resolved_map_flags);
-	slab_header_t* new_slab = initSlabDMA(object_size, zone, resolved_map_flags);
-	if (!new_slab) {
-		printf_serial("[KALLOC_DMA] FATAL: Out of physical memory for zone 0x%x!\r\n", zone);
-		spinlock_unlock(memlock);
-		return NULL;
-	}
-
-	new_slab->next_slab = dma_slab_head;
-	dma_slab_head = new_slab;
 
 	spinlock_unlock(memlock);
-
-	// Recurse once to grab the first chunk(s) out of the freshly created slab.
-	return kalloc_dma(bytes, flags, map_flags, phys_out);
+	return NULL;
 }
-
 
 /**
  * @brief Frees memory previously returned by kalloc_dma()
@@ -459,13 +594,6 @@ static void setChunkUsed(slab_header_t* header, size_t chunk) {
 	SET_BIT(BITLIST_BASE(header)[bitlist_spot], index);
 }
 
-// void setChunkUsed(slab_header_t* header, size_t chunk) {
-// 	size_t zero_indexed_chunk = chunk - 1;
-// 	size_t byte_idx = zero_indexed_chunk / 8;
-// 	size_t bit_idx = zero_indexed_chunk % 8;
-// 	SET_BIT(BITLIST_BASE(header)[byte_idx], (bit_idx + 1));  // +1 for macro's 1-8 indexing
-// }
-
 /**
  * @brief Set if the chunk is free in the bitlist.
  *
@@ -483,47 +611,35 @@ static void setChunkFree(slab_header_t* header, size_t chunk) {
 }
 
 static allocated_span_t* allocateSpan(void) {
-	slab_header_t* header = span_slab_start;
-	size_t chunk_number = 0;
-	while (header != NULL) {
-		chunk_number = 0;
-		for (size_t i = 0; i < header->chunk_count / 8; i++) {
-			chunk_number = i * 8;
-			for (int j = 1; j <= 8; j++) {
-				if (!GET_BIT(BITLIST_BASE(header)[i], j)) {
-					chunk_number = (i * 8) + j;
+	// Search the existing span slabs, and if they're all full make one new one and search again.
+	for (int attempt = 0; attempt < 2; attempt++) {
+		for (slab_header_t* header = span_slab_start; header != NULL; header = header->next_slab) {
+			for (size_t i = 0; i < header->chunk_count / 8; i++) {
+				for (int j = 1; j <= 8; j++) {
+					if (GET_BIT(BITLIST_BASE(header)[i], j)) continue;
 
+					size_t chunk_number = (i * 8) + j;
 					setChunkUsed(header, chunk_number);
 
-					// printf_serial("i: %llu -> j: %llu\nchunk#: %llu\n", i, j, chunk_number);
-					// printf_serial("[KALLOC] Header: 0x%llx -> bitlist_base: 0x%llx\r\n", header, BITLIST_BASE(header));
-					// printf_serial("\tchunk count: %llu -> object_size: %llu\r\n", header->chunk_count, header->object_size);
-					// printf_serial("\tchunk base: 0x%llx\r\n", header->chunk_base);
-					goto span_finish;
+					allocated_span_t* ptr = (allocated_span_t*) (header->chunk_base + ((chunk_number - 1) * sizeof(allocated_span_t)));
+
+					// Safety: Zero out the metadata before returning it
+					memset(ptr, 0, sizeof(allocated_span_t));
+
+					ptr->slab_header = header;
+					return ptr;
 				}
 			}
 		}
-		header = header->next_slab;
+
+		if (attempt == 0 && !createSpanList()) return NULL;
 	}
-
-span_finish:
-	if (header == NULL) {
-		createSpanList();
-		return allocateSpan();
-	} else {
-		allocated_span_t* ptr = (allocated_span_t*) (header->chunk_base + ((chunk_number - 1) * sizeof(allocated_span_t)));
-
-		// Safety: Zero out the metadata before returning it
-		memset(ptr, 0, sizeof(allocated_span_t));
-
-		ptr->slab_header = header;
-		return ptr;
-	}
+	return NULL;
 }
 
-static void addSpan(uintptr_t ptr, size_t count) {
+static bool addSpan(uintptr_t ptr, size_t count) {
 	allocated_span_t* span = allocateSpan();
-	if (span == NULL) return;
+	if (span == NULL) return false;
 
 	span->ptr = ptr;
 	span->size = count;
@@ -537,8 +653,7 @@ static void addSpan(uintptr_t ptr, size_t count) {
 	}
 
 	last_span = span;
-
-	// printf("added span: addr: 0x%llx -> ptr: 0x%llx -> size: %llu\n", (uintptr_t) span, span->ptr, span->size);
+	return true;
 }
 
 static allocated_span_t* findSpan(uintptr_t ptr) {
@@ -551,8 +666,6 @@ static allocated_span_t* findSpan(uintptr_t ptr) {
 }
 
 static void removeSpan(allocated_span_t* span) {
-	// printf_serial("removeSpan ptr:0x%llx size:0x%llx next:0x%llx hdr:0x%llx hdr_obj:0x%llx\r\n", span, span->size, span->next, span->slab_header, span->slab_header->object_size);
-
 	if (span->prev != NULL)
 		span->prev->next = span->next;
 	if (span->next != NULL)
@@ -565,26 +678,47 @@ static void removeSpan(allocated_span_t* span) {
 	size_t chunk = (size_t) ((uintptr_t) span - header->chunk_base) / header->object_size;
 	chunk++;
 
-	// memset(span, 0, header->object_size);
 	memset(span, 0, sizeof(allocated_span_t));
 	setChunkFree(header, chunk);
 }
 
-void kfree(void* ptr) {
-	spinlock_lock(memlock);
+// ------------------------------------------------------------------------------------------------
+// Regular Alloc/Free
+// ------------------------------------------------------------------------------------------------
 
-	{
-		slab_header_t* h = dma_slab_head;
-		while (h != NULL) {
-			if ((uintptr_t) ptr > (uintptr_t) h && (uintptr_t) ptr < (uintptr_t) h + PAGE_2MB_SIZE) {
-				printf_serial("[KALLOC] kfree() called on DMA memory (0x%llx) - use kfree_dma() instead.\r\n", (uint64_t) ptr);
-				spinlock_unlock(memlock);
-				return;
+/**
+ * @brief Slab allocation with memlock already held. `bytes` must be 1..slab_max_alloc_bytes().
+ *
+ * This is the shared core of kalloc(), and is also how the large-allocation tracking nodes get their memory.
+ */
+static void* slab_alloc_locked(size_t bytes) {
+	size_t object_size = object_size_for(bytes);
+	size_t amount_of_objects = (bytes + object_size - 1) / object_size;
+
+	// Same way we did DMA, two passes, if the first pass finds nothing, we allocate a new one and try again
+	for (int attempt = 0; attempt < 2; attempt++) {
+		for (slab_header_t* header = first_slab; header != NULL; header = header->next_slab) {
+			if (header->object_size != object_size) continue;
+
+			void* ptr = claim_chunks(header, amount_of_objects);
+			if (ptr != NULL) return ptr;
+		}
+
+		if (attempt == 0) {
+			// No space found, create new slab
+			printf_serial("[KALLOC] Requested memory allocation. Bytes: 0x%llx\r\n", (uint64_t) bytes);
+			if (!initSlab(object_size)) {
+				printf_serial("[KALLOC] Out of memory creating a %llu byte slab.\r\n", (uint64_t) object_size);
+				return NULL;
 			}
-			h = h->next_slab;
 		}
 	}
 
+	return NULL;
+}
+
+/** Frees ptr if it belongs to a regular slab. Caller holds memlock. Returns false if ptr isn't in any of them. */
+static bool slab_free_locked(void* ptr) {
 	slab_header_t* header = first_slab;
 	while (header != NULL) {
 		// If the addr is after the starting addr of the header and before the end address it's in that slab
@@ -593,8 +727,6 @@ void kfree(void* ptr) {
 			chunk++; // The caluclation gives it in terms of index, we need index + 1
 			allocated_span_t* span = findSpan((uintptr_t) ptr);
 			if (span != NULL) {
-				// printf("Found span: 0x%llx -> PTR: 0x%llx -> SIZE: 0x%llx\n", span, span->ptr, span->size);
-
 				for (size_t i = 0; i < span->size; i++) {
 					setChunkFree(header, chunk + i);
 				}
@@ -605,94 +737,59 @@ void kfree(void* ptr) {
 				memset(ptr, 0, header->object_size);
 				setChunkFree(header, chunk);
 			}
-			spinlock_unlock(memlock);
-			return;
+			return true;
 		}
 		header = header->next_slab;
 	}
-	spinlock_unlock(memlock);
+	return false;
 }
 
-#include <drivers/serial.h>
+void kfree(void* ptr) {
+	if (ptr == NULL) return;
+
+	spinlock_lock(memlock);
+
+	if (is_dma_ptr_locked(ptr)) {
+		printf_serial("[KALLOC] kfree() called on DMA memory (0x%llx) - use kfree_dma() instead.\r\n", (uint64_t) ptr);
+		spinlock_unlock(memlock);
+		return;
+	}
+
+	if (slab_free_locked(ptr)) {
+		spinlock_unlock(memlock);
+		return;
+	}
+
+	large_alloc_t* node = large_unlink_locked((uintptr_t) ptr);
+	if (node == NULL) {
+		spinlock_unlock(memlock);
+		return;
+	}
+
+	uintptr_t virt = node->virt;
+	uintptr_t phys = node->phys;
+	size_t mapped_len = node->mapped_len;
+	slab_free_locked(node); // The tracking node is an ordinary slab chunk
+	spinlock_unlock(memlock);
+
+	// Unmapping (and its TLB shootdown) happens outside memlock so other CPUs can keep allocating meanwhile.
+	// Large allocations aren't zeroed on free (just don't want to deal with super long writes, it'll be zeroed before it's allocated again)
+	large_teardown(virt, phys, mapped_len);
+}
+
 void* kalloc(size_t bytes) {
 	// A 0-byte request would make amount_of_objects 0, which the chunk-search loop can never satisfy.
 	// I really want to try to avoid touching any logic in this file when it comes to the chunks.
 	// We normalize it to 1 byte (which will turn into a 2 byte allocation), like regular malloc(0).
 	if (bytes == 0) bytes = 1;
 
+	// Too big for any slab
+	if (bytes > slab_max_alloc_bytes()) return large_alloc(bytes);
+
 	spinlock_lock(memlock);
-
-	if (bytes > PAGE_2MB_SIZE) {
-		printf_serial("[KALLOC] Requested memory allocation.\r\n\tBytes: 0x%llx ", bytes);
-		void* ret = (void*) vmm_map_sequential_pages(((int) (bytes / PAGE_2MB_SIZE)) + 1);
-		printf_serial("virt: 0x%llx", (uint64_t) ret);
-		spinlock_unlock(memlock);
-		return ret;
-	}
-
-	// Determine best object size - pick the smallest size that fits
-	size_t object_size;
-	if (bytes <= 2) object_size = WORD;
-	else if (bytes <= 4) object_size = DWORD;
-	else if (bytes <= 8) object_size = QWORD;
-	else if (bytes <= 16) object_size = OWORD;
-	else if (bytes <= 32) object_size = SIZE_32;
-	else if (bytes <= 64) object_size = SIZE_64;
-	else if (bytes <= 128) object_size = SIZE_128;
-	else if (bytes <= 256) object_size = SIZE_256;
-	else object_size = PAGE_ENTRY;
-
-	size_t amount_of_objects = (bytes + object_size - 1) / object_size;
-
-	slab_header_t* header = first_slab;
-
-	while (header != NULL) {
-		if (header->object_size != object_size) {
-			header = header->next_slab;
-			continue;
-		}
-
-		size_t consecutive_chunks = 0;
-		size_t start_chunk = 0;
-
-		// Iterate through all chunks linearly
-		for (size_t chunk = 1; chunk <= header->chunk_count; chunk++) {
-			size_t byte_idx = (chunk - 1) / 8;
-			size_t bit_idx = ((chunk - 1) % 8) + 1;
-
-			if (!GET_BIT(BITLIST_BASE(header)[byte_idx], bit_idx)) {
-				if (consecutive_chunks == 0) {
-					start_chunk = chunk;
-				}
-				consecutive_chunks++;
-
-				if (consecutive_chunks == amount_of_objects) {
-					// Found enough consecutive chunks
-					for (size_t k = 0; k < amount_of_objects; k++) {
-						setChunkUsed(header, start_chunk + k);
-					}
-
-					uintptr_t ptr = header->chunk_base + ((start_chunk - 1) * object_size);
-					if (amount_of_objects > 1) {
-						addSpan(ptr, amount_of_objects);
-					}
-					spinlock_unlock(memlock);
-					return (void*) ptr;
-				}
-			} else {
-				consecutive_chunks = 0;
-			}
-		}
-
-		header = header->next_slab;
-	}
-
-	// No space found, create new slab
-	printf_serial("[KALLOC] Requested memory allocation. Bytes: 0x%llx\r\n", bytes);
-	initSlab(object_size);
-
+	void* ret = slab_alloc_locked(bytes);
 	spinlock_unlock(memlock);
-	return kalloc(bytes);
+	return ret;
 }
 
 void* kcalloc(size_t count, size_t size) {
@@ -727,17 +824,14 @@ void* krealloc(void* ptr, size_t new_size) {
 
 	// DMA allocations live in a separate slab list with their own lifecycle
 	// They must go through kalloc_dma()/kfree_dma() instead
-	{
-		slab_header_t* h = dma_slab_head;
-		while (h != NULL) {
-			if ((uintptr_t) ptr > (uintptr_t) h && (uintptr_t) ptr < (uintptr_t) h + PAGE_2MB_SIZE) {
-				printf_serial("[KALLOC] krealloc() called on DMA memory (0x%llx) - use kalloc_dma()/kfree_dma() instead.\r\n", (uint64_t) ptr);
-				spinlock_unlock(memlock);
-				return NULL;
-			}
-			h = h->next_slab;
-		}
+	if (is_dma_ptr_locked(ptr)) {
+		printf_serial("[KALLOC] krealloc() called on DMA memory (0x%llx) - use kalloc_dma()/kfree_dma() instead.\r\n", (uint64_t) ptr);
+		spinlock_unlock(memlock);
+		return NULL;
 	}
+
+	size_t old_capacity = 0;
+	bool found = false;
 
 	slab_header_t* header = first_slab;
 	while (header != NULL) {
@@ -745,33 +839,43 @@ void* krealloc(void* ptr, size_t new_size) {
 			// Multi-chunk allocations are tracked via allocated_span_t
 			// Single-chunk ones just occupy exactly one object_size-sized chunk.
 			allocated_span_t* span = findSpan((uintptr_t) ptr);
-			size_t old_capacity = span ? span->size * header->object_size : header->object_size;
-
-			if (new_size <= old_capacity) {
-				// Already fits within the chunk(s) it has, nothing to move.
-				spinlock_unlock(memlock);
-				return ptr;
-			}
-
-			// Needs to grow, need to release the lock so the others can work on it
-			spinlock_unlock(memlock);
-
-			void* new_ptr = kalloc(new_size);
-			if (new_ptr == NULL) return NULL;
-
-			memcpy(new_ptr, ptr, old_capacity);
-			kfree(ptr);
-			return new_ptr;
+			old_capacity = span ? span->size * header->object_size : header->object_size;
+			found = true;
+			break;
 		}
 		header = header->next_slab;
 	}
 
+	if (!found) {
+		// Not a slab pointer, it might be a large allocation. Those are mapped in whole 4KB pages, so all of that is usable.
+		large_alloc_t* large = large_find_locked((uintptr_t) ptr);
+		if (large != NULL) {
+			old_capacity = large->mapped_len;
+			found = true;
+		}
+	}
+
 	spinlock_unlock(memlock);
-	// ptr wasn't found in any tracked slab.
-	// Large allocations bypass slab tracking,  so their size is unknown here.
-	// We refuse rather than guess and risk an out-of-bounds copy.
-	printf_serial("[KALLOC] krealloc() called on untracked pointer (0x%llx) - large (>2MB) allocations can't be resized.\r\n", (uint64_t) ptr);
-	return NULL;
+
+	if (!found) {
+		// ptr wasn't found in any tracked slab or large allocation.
+		// We refuse rather than guess and risk an out-of-bounds copy.
+		printf_serial("[KALLOC] krealloc() called on untracked pointer (0x%llx).\r\n", (uint64_t) ptr);
+		return NULL;
+	}
+
+	if (new_size <= old_capacity) {
+		// Already fits within the chunk(s) it has, nothing to move.
+		return ptr;
+	}
+
+	// Needs to grow. The lock is already released so kalloc()/kfree() can take it.
+	void* new_ptr = kalloc(new_size);
+	if (new_ptr == NULL) return NULL;
+
+	memcpy(new_ptr, ptr, old_capacity);
+	kfree(ptr);
+	return new_ptr;
 }
 
 #pragma GCC pop_options

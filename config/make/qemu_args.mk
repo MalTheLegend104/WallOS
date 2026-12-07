@@ -11,7 +11,7 @@ ARGS += \
 #   -device pci-ohci,id=ohci \
 
 # ARGS += -device ahci,id=ahci0 \
-#   -drive file=test/images/disk.img,if=none,id=d1 \
+#   -drive file=tests/images/disk.img,if=none,id=d1 \
 #   -device ide-hd,drive=d1,bus=ahci0.0
 
 # Uncomment this to add audio devices to the system.

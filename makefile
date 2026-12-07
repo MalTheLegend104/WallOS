@@ -231,23 +231,85 @@ lto_list:
 	echo "LTO objects: $(LTO_OBJS)"
 
 # ----------------------------------------------------
+# BOOT IMAGES 
+# ----------------------------------------------------
+# Needs: grub-common, grub-pc-bin, grub-efi-amd64-bin, xorriso, mtools, dosfstools
+#
+# Outputs:
+#   dist/x86_64/WallOS.iso    hybrid ISO, boots BIOS + UEFI (optical media or dd to USB)
+#   dist/x86_64/BOOTX64.EFI   STANDALONE GRUB EFI binary. Can copy to target to install. 
+#                             It is also placed at /EFI/BOOT/BOOTX64.EFI on the ISO so the installer can copy it.
+GRUB_BIOS_DIR ?= /usr/lib/grub/i386-pc
+GRUB_EFI_DIR  ?= /usr/lib/grub/x86_64-efi
+GRUB_CFG      := targets/x86_64/iso/boot/grub/grub.cfg
+
+KERNEL_BIN := dist/x86_64/WallOS.bin
+ISO        := dist/x86_64/WallOS.iso
+EFI_BIN    := dist/x86_64/BOOTX64.EFI
+IMG_DIR    := build/image
+ISO_ROOT   := $(IMG_DIR)/iso_root
+
+# These modules are what is compiled into the binary
+# We still do insmod and copy the modules to the installer as needed
+GRUB_MODULES := multiboot2 normal configfile search search_fs_file search_fs_uuid echo test ls \
+                iso9660 fat ext2 part_msdos part_gpt all_video video gfxterm
+
+# Embedded config, runs as soon as GRUB starts.\
+# It prefers the device GRUB was loaded from, and searches if the kernel isn't there.
+$(IMG_DIR)/embedded.cfg:
+	mkdir -p $(IMG_DIR)
+	printf '%s\n' \
+		'if [ ! -f ($$root)/boot/WallOS.bin ]; then' \
+		'    search --no-floppy --file --set=root /boot/WallOS.bin' \
+		'fi' \
+		'set prefix=($$root)/boot/grub' \
+		'configfile $$prefix/grub.cfg' > $@
+
+# BIOS El Torito image (cdboot.img + core.img in one)
+$(IMG_DIR)/bios-eltorito.img: $(IMG_DIR)/embedded.cfg
+	echo "grub-mkimage -> $@"
+	grub-mkimage -O i386-pc-eltorito -d $(GRUB_BIOS_DIR) -p /boot/grub -c $< -o $@ biosdisk $(GRUB_MODULES)
+
+# UEFI application, fully self-contained
+$(IMG_DIR)/BOOTX64.EFI: $(IMG_DIR)/embedded.cfg
+	echo "grub-mkimage -> $@"
+	grub-mkimage -O x86_64-efi -d $(GRUB_EFI_DIR) -p /boot/grub -c $< -o $@ $(GRUB_MODULES)
+
+
+MKFS_CMD := $(if $(filter 1,$(MKFS_SUDO)),sudo mkfs.fat,mkfs.fat)
+
+# Small FAT image holding the EFI app, used as the ISO's El Torito EFI image
+$(IMG_DIR)/efi.img: $(IMG_DIR)/BOOTX64.EFI
+	rm -f $@
+	truncate -s 4M $@
+	$(MKFS_CMD) -n WALLOSEFI $@ > /dev/null
+	mmd -i $@ ::/EFI ::/EFI/BOOT
+	mcopy -i $@ $< ::/EFI/BOOT/BOOTX64.EFI
+
+# ----------------------------------------------------
 # COMMANDS
 # ---------------------------------------------------------
 # All the commands for building, cleaning, running, etc.
 # all 	-> builds for all supported architectures
-# build 		-> builds for x86-64 (default)
+# build 		-> builds for x86-64 (default): links the kernel, builds standalone BOOTX64.EFI and the hybrid ISO
+# efi			-> just builds the standalone dist/x86_64/BOOTX64.EFI
 # build_arm64 	-> builds for Aarch64 <-------------------- This doesnt exist yet. It's just an example.
 # clean 		-> deletes all build files, iso's, etc.
 # qemu			-> builds x86-64 iso, then runs in qemu
 
-.PHONY: all build clean qemu
+.PHONY: all build efi clean qemu qemu_only qemu_bios
 
 all:
 	+$(MAKE) -f $(THIS_FILE) initrd
 	+$(MAKE) -f $(THIS_FILE) libs
 	+$(MAKE) -f $(THIS_FILE) build
 
-build: $(LIBC_OBJ) $(KLIBC_OBJ) $(KCORE_OBJ) $(x86_64_OBJ) $(IDT_C_OBJ) initrd_temp
+efi: $(IMG_DIR)/BOOTX64.EFI
+	mkdir -p dist/x86_64
+	cp $< $(EFI_BIN)
+	echo "Standalone EFI binary -> $(EFI_BIN)"
+
+build: $(LIBC_OBJ) $(KLIBC_OBJ) $(KCORE_OBJ) $(x86_64_OBJ) $(IDT_C_OBJ) initrd_temp efi $(IMG_DIR)/bios-eltorito.img $(IMG_DIR)/efi.img $(GRUB_CFG)
 	echo "$(COLOR_CYAN)<--------------------------------------------------------->$(END_COLOR)"
 	echo "$(COLOR_CYAN)<-----------------Building x86_64 Kernel------------------>$(END_COLOR)"
 	echo "$(COLOR_CYAN)<--------------------------------------------------------->$(END_COLOR)"
@@ -255,17 +317,32 @@ build: $(LIBC_OBJ) $(KLIBC_OBJ) $(KCORE_OBJ) $(x86_64_OBJ) $(IDT_C_OBJ) initrd_t
 	echo "<---------------Linking--------------->"
 	$(WALLOS_LINK_DRIVER) -flto=auto -O2 -mcmodel=kernel -mno-red-zone \
 	    -ffreestanding -nostdlib -static -Wl,-n \
-	    -T targets/x86_64/linker.ld -o dist/x86_64/WallOS.bin \
+	    -T targets/x86_64/linker.ld -o $(KERNEL_BIN) \
 	    dist/initrd.o $(LIBC_OBJ) $(KLIBC_OBJ) $(x86_64_OBJ) $(IDT_C_OBJ) $(KCORE_OBJ) $(LIBRARY_FLAGS) $(LINKER_FLAGS) -lgcc
 	echo "<------------Compiling ISO------------>"
-# 	cp dist/x86_64/WallOS.bin targets/x86_64/iso/boot/WallOS.bin && \
-#	grub-mkrescue /usr/lib/grub/i386-pc -o dist/x86_64/WallOS.iso targets/x86_64/iso
-# This in theory makes it work for both regular BIOS and UEFI.
-# I think this works in practice but I need to actually finish apollo before I can fully test it.
-	cp dist/x86_64/WallOS.bin targets/x86_64/iso/boot/WallOS.bin && \
-	grub-mkrescue -o dist/x86_64/WallOS.iso targets/x86_64/iso --modules="multiboot2"
+	rm -rf $(ISO_ROOT)
+	mkdir -p $(ISO_ROOT)/boot/grub/i386-pc $(ISO_ROOT)/boot/grub/x86_64-efi $(ISO_ROOT)/boot/grub/fonts $(ISO_ROOT)/EFI/BOOT
+# Start from the whole targets/x86_64/iso tree, like grub-mkrescue did, then add to it
+	cp -a targets/x86_64/iso/. $(ISO_ROOT)/
+	cp $(KERNEL_BIN) $(ISO_ROOT)/boot/WallOS.bin
+	cp $(IMG_DIR)/bios-eltorito.img $(ISO_ROOT)/boot/grub/i386-pc/eltorito.img
+	cp $(IMG_DIR)/BOOTX64.EFI $(ISO_ROOT)/EFI/BOOT/BOOTX64.EFI
+# GRUB modules + font
+	cp $(GRUB_BIOS_DIR)/*.mod $(GRUB_BIOS_DIR)/*.lst $(ISO_ROOT)/boot/grub/i386-pc/
+	cp $(GRUB_EFI_DIR)/*.mod $(GRUB_EFI_DIR)/*.lst $(ISO_ROOT)/boot/grub/x86_64-efi/
+	cp /usr/share/grub/unicode.pf2 $(ISO_ROOT)/boot/grub/fonts/ 2>/dev/null || true
+	xorriso -as mkisofs -quiet \
+	    -iso-level 3 -full-iso9660-filenames -joliet -joliet-long -rational-rock \
+	    -volid WALLOS \
+	    --grub2-mbr $(GRUB_BIOS_DIR)/boot_hybrid.img \
+	    --protective-msdos-label \
+	    -b boot/grub/i386-pc/eltorito.img -no-emul-boot -boot-load-size 4 \
+	    -boot-info-table --grub2-boot-info \
+	    -eltorito-alt-boot -e --interval:appended_partition_2:all:: -no-emul-boot \
+	    -append_partition 2 C12A7328-F81F-11D2-BA4B-00A0C93EC93B $(IMG_DIR)/efi.img \
+	    -appended_part_as_gpt \
+	    -o $(ISO) $(ISO_ROOT)
 	echo "<---------Finished  Compiling--------->"
-
 	echo "$(COLOR_CYAN)<--------------------------------------------------------->$(END_COLOR)"
 	echo "$(COLOR_CYAN)<-----------------Finished x86_64 Kernel------------------>$(END_COLOR)"
 	echo "$(COLOR_CYAN)<--------------------------------------------------------->$(END_COLOR)"
@@ -279,14 +356,14 @@ initrd_temp:
 
 
 qemu: all
-# 	qemu-system-x86_64 -cdrom dist/x86_64/WallOS.iso  -cpu max $(ARGS)
-	qemu-system-x86_64 -bios /usr/share/ovmf/OVMF.fd -cdrom dist/x86_64/WallOS.iso $(ARGS)
+	qemu-system-x86_64 -bios /usr/share/ovmf/OVMF.fd -cdrom $(ISO) $(ARGS)
 
 qemu_only:
-	qemu-system-x86_64 -bios /usr/share/ovmf/OVMF.fd -cdrom dist/x86_64/WallOS.iso $(ARGS)
+	echo $(ARGS)
+	qemu-system-x86_64 -bios /usr/share/ovmf/OVMF.fd -cdrom $(ISO) $(ARGS)
 
 qemu_bios:
-	qemu-system-x86_64 -cdrom dist/x86_64/WallOS.iso  -cpu max $(ARGS)
+	qemu-system-x86_64 -cdrom $(ISO) -cpu max $(ARGS)
 
 clean: libs_clean initrd_clean
 	rm -rf build && echo "$(COLOR_GREEN)Cleaned build folder$(END_COLOR)"

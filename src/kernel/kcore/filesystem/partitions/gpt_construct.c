@@ -1,11 +1,12 @@
-#include <stdbool.h>
-#include <stdlib.h>
-#include <string.h>
-#include <filesystem/wdm.h>
 #include <filesystem/partitions/wallos_gpt.h>
+#include <filesystem/wdm.h>
+#include <klibc/crc32.h>
 #include <klibc/kernel_rng.h>
 #include <memory/kernel_alloc.h>
-#include <klibc/crc32.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
 /**
  * @internal
@@ -18,7 +19,7 @@ static inline bool gpt_ranges_overlap(uint64_t a_first, uint64_t a_last, uint64_
 bool gpt_partition_entry_is_free(const gpt_partition_entry_t* entry) {
 	if (!entry) return true; // If there is no entry, that means it's free
 
-	static const uint8_t zero_guid[16] = { 0 };
+	static const uint8_t zero_guid[16] = {0};
 	return memcmp(entry->partition_type_guid, zero_guid, sizeof(zero_guid)) == 0;
 }
 
