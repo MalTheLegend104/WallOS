@@ -10,6 +10,10 @@ ARGS += \
 #   -device usb-ehci,id=ehci0 \
 #   -device pci-ohci,id=ohci \
 
+ARGS += \
+  -netdev user,id=net0 \
+  -device e1000e,netdev=net0,mac=52:54:00:12:34:56
+
 # ARGS += -device ahci,id=ahci0 \
 #   -drive file=tests/images/disk.img,if=none,id=d1 \
 #   -device ide-hd,drive=d1,bus=ahci0.0

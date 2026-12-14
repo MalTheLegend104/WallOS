@@ -48,8 +48,8 @@ static void refresh_best_counter_cache(void) {
 	best_counter_cache.clock = counter_best;
 	best_counter_cache.read = counter_best->read;
 
-	best_counter_cache.ticks_per_us_q32 = (counter_best->frequency_hz << TICK_SCALE_SHIFT) / 1000000ULL;
-	best_counter_cache.ticks_per_ns_q32 = (counter_best->frequency_hz << TICK_SCALE_SHIFT) / 1000000000ULL;
+	best_counter_cache.ticks_per_us_q32 = (uint64_t) (((__uint128_t) counter_best->frequency_hz << TICK_SCALE_SHIFT) / 1000000ULL);
+	best_counter_cache.ticks_per_ns_q32 = (uint64_t) (((__uint128_t) counter_best->frequency_hz << TICK_SCALE_SHIFT) / 1000000000ULL);
 }
 
 
@@ -195,7 +195,7 @@ wall_time_t unix_to_wall_time(int64_t timestamp) {
 void busy_wait_ns(uint32_t ns) {
 	if (!best_counter_cache.clock) return;
 
-	uint64_t ticks_needed = (uint64_t) (((__uint128_t) ns * best_counter_cache.ticks_per_ns_q32) >> TICK_SCALE_SHIFT);
+	uint64_t ticks_needed = (uint64_t) ((((__uint128_t) ns * best_counter_cache.ticks_per_ns_q32) + ((1ULL << TICK_SCALE_SHIFT) - 1)) >> TICK_SCALE_SHIFT);
 	if (ticks_needed == 0) ticks_needed = 1; /* round short waits up to 1 tick */
 
 	uint64_t (*read)(counter_clock_t*) = best_counter_cache.read;
@@ -208,7 +208,7 @@ void busy_wait_ns(uint32_t ns) {
 void busy_wait_us(uint32_t us) {
 	if (!best_counter_cache.clock) return;
 
-	uint64_t ticks_needed = (uint64_t) (((__uint128_t) us * best_counter_cache.ticks_per_us_q32) >> TICK_SCALE_SHIFT);
+	uint64_t ticks_needed = (uint64_t) ((((__uint128_t) us * best_counter_cache.ticks_per_us_q32) + ((1ULL << TICK_SCALE_SHIFT) - 1)) >> TICK_SCALE_SHIFT);
 	if (ticks_needed == 0) ticks_needed = 1;  // round short waits up to 1 tick
 
 	uint64_t (*read)(counter_clock_t*) = best_counter_cache.read;

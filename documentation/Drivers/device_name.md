@@ -17,7 +17,7 @@ Every device carries a `device_interface_flags_t` (a `uint64_t` bitmask) describ
 - **Bits 12-31 - Controller Type.** What controller manages it (`DEV_INT_AHCI`, `DEV_INT_NVME`, `DEV_INT_XHCI`, `DEV_INT_EHCI`, `DEV_INT_OHCI`, `DEV_INT_UHCI`, `DEV_INT_HDA`).
 - **Bits 32-51 - Protocol/Class.** What protocol it exposes (`DEV_INT_HID`, `DEV_INT_MSC`, `DEV_INT_CDC`, `DEV_INT_AUDIO`, `DEV_INT_NET_MAC`, `DEV_INT_VIDEO`).
 - **Bits 52-60 - Low-Speed/Embedded.** For simple embedded buses (`DEV_INT_I2C`, `DEV_INT_SPI`, `DEV_INT_UART`, `DEV_INT_GPIO`, `DEV_INT_SDIO`).
-- **Bit 61 - Already Bound.** Set for devices that initialize and manage themselves entirely during early init (timers being the main example) rather than going through `dm_bind()`. This just tells the rest of the driver system "don't bother, this one's handled."
+- **Bit 61 - Already Bound.** Set for devices that initialize and manage themselves entirely during early init (timers being the main example) rather than going through `dm_bind_device()` (see the [driver manager](driver_manager.md)). This just tells the rest of the driver system "don't bother, this one's handled."
 - **Bit 62 - Interface Only.** Marks synthetic nodes that exist purely to give real devices a parent. `pci_discover()`'s `pci` node and USB controller "ports", for example. `DEV_INT_IS_REAL(x)` filters these out during probing/binding.
 - **Bit 63 - Unknown.** The device was seen but couldn't be classified. It can still carry other flags (e.g. we might know it's on a PCI bus but not what it is).
 
@@ -90,7 +90,7 @@ Reach for this only when there's no better way to get at the devices you need, i
 
 ## Bound vs. Unbound
 
-A device is considered **bound** if it has a driver attached, either `bound_driver` is set, or it carries `DEV_INT_ALREADY_BOUND` (self-managed devices like timers that never go through the normal binding path). Interface-only nodes (`DEV_INT_INTERFACE_ONLY`) are excluded from both categories; they're structural, not drivable. `device_is_bound()` / `device_is_unbound()` encode this, and the `dev list --bound`/`--unbound` filters use them directly.
+A device is considered **bound** if it has a driver attached, either `bound_driver` is set, or it carries `DEV_INT_ALREADY_BOUND` (self-managed devices like timers that never go through the normal binding path). Interface-only nodes (`DEV_INT_INTERFACE_ONLY`) are excluded from both categories (they're structural, not "drivable"). How a driver actually gets chosen and attached is covered in [driver_manager.md](driver_manager.md).
 
 ## The `dev` Command
 

@@ -1,0 +1,203 @@
+#include <device/device_manager.h>
+
+#include <drivers/driver_manager.h>
+#include <drivers/net/intel/common.h>
+#include <drivers/net/intel/e1000e.h>
+#include <drivers/serial.h>
+
+// PCI device IDs handled by this driver. The lists are from Linux's e1000e device ID list (drivers/net/ethernet/intel/e1000e/hw.h).
+// Comments are the Linux E1000_DEV_ID_* names.
+// Two families are active:
+//   - e1000e_82571.c: copper 8257x (82571/2/3/4/83)
+//   - e1000e_ich.c: ICH8/9/10 and I217/I218/I219 (PCH and PCH2 are not supported)
+static const wallos_device_id_t e1000e_ids[] = {
+	// 82571 (copper only, the fiber/SerDes require separate link setup, not worth it for now)
+	{PCI_VENDOR_INTEL, 0x105E}, // 82571EB_COPPER
+	{PCI_VENDOR_INTEL, 0x10A4}, // 82571EB_QUAD_COPPER
+	{PCI_VENDOR_INTEL, 0x10D5}, // 82571PT_QUAD_COPPER
+	{PCI_VENDOR_INTEL, 0x10BC}, // 82571EB_QUAD_COPPER_LP
+	// {PCI_VENDOR_INTEL, 0x105F}, // 82571EB_FIBER
+	// {PCI_VENDOR_INTEL, 0x1060}, // 82571EB_SERDES
+	// {PCI_VENDOR_INTEL, 0x10A5}, // 82571EB_QUAD_FIBER
+	// {PCI_VENDOR_INTEL, 0x10D9}, // 82571EB_SERDES_DUAL
+	// {PCI_VENDOR_INTEL, 0x10DA}, // 82571EB_SERDES_QUAD
+
+	// 82572
+	{PCI_VENDOR_INTEL, 0x107D}, // 82572EI_COPPER
+	{PCI_VENDOR_INTEL, 0x10B9}, // 82572EI
+	// {PCI_VENDOR_INTEL, 0x107E}, // 82572EI_FIBER
+	// {PCI_VENDOR_INTEL, 0x107F}, // 82572EI_SERDES
+
+	// 82573
+	{PCI_VENDOR_INTEL, 0x108B}, // 82573E
+	{PCI_VENDOR_INTEL, 0x108C}, // 82573E_IAMT
+	{PCI_VENDOR_INTEL, 0x109A}, // 82573L
+
+	// 82574 / 82583
+	{PCI_VENDOR_INTEL, 0x10D3}, // 82574L (QEMU's "e1000e")
+	{PCI_VENDOR_INTEL, 0x10F6}, // 82574LA
+	{PCI_VENDOR_INTEL, 0x150C}, // 82583V
+
+	// 80003ES2LAN (server part, different TIPG/PHY handling, probably its own family later)
+	// {PCI_VENDOR_INTEL, 0x1096}, // 80003ES2LAN_COPPER_DPT
+	// {PCI_VENDOR_INTEL, 0x1098}, // 80003ES2LAN_SERDES_DPT
+	// {PCI_VENDOR_INTEL, 0x10BA}, // 80003ES2LAN_COPPER_SPT
+	// {PCI_VENDOR_INTEL, 0x10BB}, // 80003ES2LAN_SERDES_SPT
+
+	// Everything below is handled by the ich_lan family
+
+	// ICH8
+	{PCI_VENDOR_INTEL, 0x1501}, // ICH8_82567V_3
+	{PCI_VENDOR_INTEL, 0x1049}, // ICH8_IGP_M_AMT
+	{PCI_VENDOR_INTEL, 0x104A}, // ICH8_IGP_AMT
+	{PCI_VENDOR_INTEL, 0x104B}, // ICH8_IGP_C
+	{PCI_VENDOR_INTEL, 0x104C}, // ICH8_IFE
+	{PCI_VENDOR_INTEL, 0x10C4}, // ICH8_IFE_GT
+	{PCI_VENDOR_INTEL, 0x10C5}, // ICH8_IFE_G
+	{PCI_VENDOR_INTEL, 0x104D}, // ICH8_IGP_M
+
+	// ICH9
+	{PCI_VENDOR_INTEL, 0x10BD}, // ICH9_IGP_AMT
+	{PCI_VENDOR_INTEL, 0x10E5}, // ICH9_BM
+	{PCI_VENDOR_INTEL, 0x10F5}, // ICH9_IGP_M_AMT
+	{PCI_VENDOR_INTEL, 0x10BF}, // ICH9_IGP_M
+	{PCI_VENDOR_INTEL, 0x10CB}, // ICH9_IGP_M_V
+	{PCI_VENDOR_INTEL, 0x294C}, // ICH9_IGP_C
+	{PCI_VENDOR_INTEL, 0x10C0}, // ICH9_IFE
+	{PCI_VENDOR_INTEL, 0x10C3}, // ICH9_IFE_GT
+	{PCI_VENDOR_INTEL, 0x10C2}, // ICH9_IFE_G
+
+	// ICH10
+	{PCI_VENDOR_INTEL, 0x10CC}, // ICH10_R_BM_LM
+	{PCI_VENDOR_INTEL, 0x10CD}, // ICH10_R_BM_LF
+	{PCI_VENDOR_INTEL, 0x10CE}, // ICH10_R_BM_V
+	{PCI_VENDOR_INTEL, 0x10DE}, // ICH10_D_BM_LM
+	{PCI_VENDOR_INTEL, 0x10DF}, // ICH10_D_BM_LF
+	{PCI_VENDOR_INTEL, 0x1525}, // ICH10_D_BM_V
+
+	// PCH / PCH2 (82577/82578/82579): not implemented. They need HV/LV PHY workarounds.
+	// {PCI_VENDOR_INTEL, 0x10EA}, // PCH_M_HV_LM
+	// {PCI_VENDOR_INTEL, 0x10EB}, // PCH_M_HV_LC
+	// {PCI_VENDOR_INTEL, 0x10EF}, // PCH_D_HV_DM
+	// {PCI_VENDOR_INTEL, 0x10F0}, // PCH_D_HV_DC
+	// {PCI_VENDOR_INTEL, 0x1502}, // PCH2_LV_LM
+	// {PCI_VENDOR_INTEL, 0x1503}, // PCH2_LV_V
+
+	// PCH LPT (I217 / I218)
+	{PCI_VENDOR_INTEL, 0x153A}, // PCH_LPT_I217_LM
+	{PCI_VENDOR_INTEL, 0x153B}, // PCH_LPT_I217_V
+	{PCI_VENDOR_INTEL, 0x155A}, // PCH_LPTLP_I218_LM
+	{PCI_VENDOR_INTEL, 0x1559}, // PCH_LPTLP_I218_V
+	{PCI_VENDOR_INTEL, 0x15A0}, // PCH_I218_LM2
+	{PCI_VENDOR_INTEL, 0x15A1}, // PCH_I218_V2
+	{PCI_VENDOR_INTEL, 0x15A2}, // PCH_I218_LM3 (Wildcat Point)
+	{PCI_VENDOR_INTEL, 0x15A3}, // PCH_I218_V3 (Wildcat Point)
+
+	// PCH SPT (I219). Includes the LBG part and CMP LM12/V12, Linux binds those to board_pch_spt
+	{PCI_VENDOR_INTEL, 0x156F}, // PCH_SPT_I219_LM
+	{PCI_VENDOR_INTEL, 0x1570}, // PCH_SPT_I219_V
+	{PCI_VENDOR_INTEL, 0x15B7}, // PCH_SPT_I219_LM2 (SPT-H)
+	{PCI_VENDOR_INTEL, 0x15B8}, // PCH_SPT_I219_V2 (SPT-H)
+	{PCI_VENDOR_INTEL, 0x15B9}, // PCH_LBG_I219_LM3
+	{PCI_VENDOR_INTEL, 0x15D7}, // PCH_SPT_I219_LM4
+	{PCI_VENDOR_INTEL, 0x15D8}, // PCH_SPT_I219_V4
+	{PCI_VENDOR_INTEL, 0x15E3}, // PCH_SPT_I219_LM5
+	{PCI_VENDOR_INTEL, 0x15D6}, // PCH_SPT_I219_V5
+	{PCI_VENDOR_INTEL, 0x0D53}, // PCH_CMP_I219_LM12
+	{PCI_VENDOR_INTEL, 0x0D55}, // PCH_CMP_I219_V12
+
+	// PCH CNP (I219), plus ICP and the first two CMP parts
+	{PCI_VENDOR_INTEL, 0x15BD}, // PCH_CNP_I219_LM6
+	{PCI_VENDOR_INTEL, 0x15BE}, // PCH_CNP_I219_V6
+	{PCI_VENDOR_INTEL, 0x15BB}, // PCH_CNP_I219_LM7
+	{PCI_VENDOR_INTEL, 0x15BC}, // PCH_CNP_I219_V7
+	{PCI_VENDOR_INTEL, 0x15DF}, // PCH_ICP_I219_LM8
+	{PCI_VENDOR_INTEL, 0x15E0}, // PCH_ICP_I219_V8
+	{PCI_VENDOR_INTEL, 0x15E1}, // PCH_ICP_I219_LM9
+	{PCI_VENDOR_INTEL, 0x15E2}, // PCH_ICP_I219_V9
+	{PCI_VENDOR_INTEL, 0x0D4E}, // PCH_CMP_I219_LM10
+	{PCI_VENDOR_INTEL, 0x0D4F}, // PCH_CMP_I219_V10
+	{PCI_VENDOR_INTEL, 0x0D4C}, // PCH_CMP_I219_LM11
+	{PCI_VENDOR_INTEL, 0x0D4D}, // PCH_CMP_I219_V11
+
+	// PCH TGP (I219)
+	{PCI_VENDOR_INTEL, 0x15FB}, // PCH_TGP_I219_LM13
+	{PCI_VENDOR_INTEL, 0x15FC}, // PCH_TGP_I219_V13
+	{PCI_VENDOR_INTEL, 0x15F9}, // PCH_TGP_I219_LM14
+	{PCI_VENDOR_INTEL, 0x15FA}, // PCH_TGP_I219_V14
+	{PCI_VENDOR_INTEL, 0x15F4}, // PCH_TGP_I219_LM15
+	{PCI_VENDOR_INTEL, 0x15F5}, // PCH_TGP_I219_V15
+
+	// PCH ADP / RPL (I219)
+	{PCI_VENDOR_INTEL, 0x1A1E}, // PCH_ADP_I219_LM16
+	{PCI_VENDOR_INTEL, 0x1A1F}, // PCH_ADP_I219_V16
+	{PCI_VENDOR_INTEL, 0x1A1C}, // PCH_ADP_I219_LM17
+	{PCI_VENDOR_INTEL, 0x1A1D}, // PCH_ADP_I219_V17
+	{PCI_VENDOR_INTEL, 0x0DC7}, // PCH_RPL_I219_LM22
+	{PCI_VENDOR_INTEL, 0x0DC8}, // PCH_RPL_I219_V22
+	{PCI_VENDOR_INTEL, 0x0DC5}, // PCH_RPL_I219_LM23
+	{PCI_VENDOR_INTEL, 0x0DC6}, // PCH_RPL_I219_V23
+	{PCI_VENDOR_INTEL, 0x550C}, // PCH_ADP_I219_LM19
+	{PCI_VENDOR_INTEL, 0x550D}, // PCH_ADP_I219_V19
+
+	// PCH MTP (I219). Includes LNP and ARL. These need the K1 reconfigure.
+	{PCI_VENDOR_INTEL, 0x550A}, // PCH_MTP_I219_LM18
+	{PCI_VENDOR_INTEL, 0x550B}, // PCH_MTP_I219_V18
+	{PCI_VENDOR_INTEL, 0x550E}, // PCH_LNP_I219_LM20
+	{PCI_VENDOR_INTEL, 0x550F}, // PCH_LNP_I219_V20
+	{PCI_VENDOR_INTEL, 0x5510}, // PCH_LNP_I219_LM21
+	{PCI_VENDOR_INTEL, 0x5511}, // PCH_LNP_I219_V21
+	{PCI_VENDOR_INTEL, 0x57A0}, // PCH_ARL_I219_LM24
+	{PCI_VENDOR_INTEL, 0x57A1}, // PCH_ARL_I219_V24
+
+	// PCH PTP (I219). Includes NVL.
+	{PCI_VENDOR_INTEL, 0x57B3}, // PCH_PTP_I219_LM25
+	{PCI_VENDOR_INTEL, 0x57B4}, // PCH_PTP_I219_V25
+	{PCI_VENDOR_INTEL, 0x57B7}, // PCH_PTP_I219_LM27
+	{PCI_VENDOR_INTEL, 0x57B8}, // PCH_PTP_I219_V27
+	{PCI_VENDOR_INTEL, 0x57B9}, // PCH_NVL_I219_LM29
+	{PCI_VENDOR_INTEL, 0x57BA}, // PCH_NVL_I219_V29
+};
+
+// Which family backend owns this device
+static const intel_family_t* e1000e_pick_family(uint16_t device_id) {
+	if (e1000e_ich_lan_supports(device_id)) return &e1000e_ich_lan_family;
+	return &e1000e_82571_family;
+}
+
+static int e1000e_probe(wallos_device_t* dev) {
+	(void) dev;
+	return 0;
+}
+
+static void e1000e_attach(wallos_device_t* dev) {
+	intel_attach(dev, e1000e_pick_family(dev->device_id));
+}
+
+static void e1000e_detach(wallos_device_t* dev) {
+	intel_detach(dev);
+}
+
+static wallos_driver_t e1000e_driver = {
+	.name = "e1000e",
+
+	// Needs to be a PCI device exposing a network MAC
+	.match_flags = DEV_INT_PCI | DEV_INT_NET_MAC,
+	.match_mask = DEV_INT_PCI | DEV_INT_NET_MAC,
+
+	.id_table = e1000e_ids,
+	.id_table_count = DM_ID_COUNT(e1000e_ids),
+
+	.ops = {
+		.attach = e1000e_attach,
+		.probe = e1000e_probe,
+		.detach = e1000e_detach
+	}
+};
+
+void e1000e_init(void) {
+	dm_error_t err = dm_register_driver(&e1000e_driver);
+	if (err != DM_ERROR_NONE) {
+		printf_serial("[E1000E] Failed to register driver (%d)\r\n", (int) err);
+	}
+}

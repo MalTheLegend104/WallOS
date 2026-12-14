@@ -1,3 +1,5 @@
+#include <drivers/net/intel/e1000.h>
+#include <drivers/net/nic.h>
 #include <print_type.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -265,6 +267,9 @@ extern "C" {
 	ws_error_t atlas_register(void);
 
 	void set_initial_cwd(const char* str);
+
+	void intel_nic_init();
+	// bool nic_test_arp(nic_t* nic, const uint8_t target_ip[4]);
 }
 
 extern void register_drive_filesystems(void);
@@ -320,12 +325,12 @@ void setup_commands() {
 	cpu_command.arguments_count = cpu_info_args_count;
 	ws_registerCommand(cpu_command);
 
-	ws_command_t sched_test_command = {};
-	sched_test_command.main_func = sched_test;
-	sched_test_command.command_name = "sched";
-	sched_test_command.arguments = sched_test_args;
-	sched_test_command.arguments_count = sched_test_args_count;
-	ws_registerCommand(sched_test_command);
+	// ws_command_t sched_test_command = {};
+	// sched_test_command.main_func = sched_test;
+	// sched_test_command.command_name = "sched";
+	// sched_test_command.arguments = sched_test_args;
+	// sched_test_command.arguments_count = sched_test_args_count;
+	// ws_registerCommand(sched_test_command);
 
 	// ws_command_t vmm_test_command = {};
 	// vmm_test_command.main_func = vmm_test;
@@ -505,6 +510,7 @@ void kernel_main(unsigned int magic, multiboot_info* mbt_info) {
 
 	// register_usb_controller_drivers();
 	usb_init();
+	intel_nic_init();
 
 	printf_color(PRINT_COLOR_GREEN, PRINT_DEFAULT_BG, "Starting global driver binding...\n");
 	dm_bind_all_registered();
@@ -521,6 +527,14 @@ void kernel_main(unsigned int magic, multiboot_info* mbt_info) {
 	arch_init_cpus();
 	system_poll_start(); // this is a task that polls for subsystems that require it. it's a P1 task.
 
+	// Small NIC test
+	// The arp code I wrote will not stay, it'll be rewritten properly
+	// static const uint8_t gw[4] = {192, 168, 1, 1};
+	// static const uint8_t gw[4] = {10, 0, 2, 2};
+	// nic_t* nic = nic_get_by_index(0);
+	// if (nic && !nic_test_arp(nic, gw)) {
+	// 	intel_dump_state((intel_dev_t*) nic->priv);
+	// }
 	// ------------------------------------------------------------------------------------------------
 	// ------------------------------------------------------------------------------------------------
 	// Everything after this point should be handoff code.

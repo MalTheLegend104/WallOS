@@ -6,10 +6,11 @@ ROOT_DIR = "$(CURDIR)/root"
 all: install
 
 build:
-	@x86_64-wallos-gcc -z separate-code -z max-page-size=4096 -mno-red-zone $(ROOT_DIR)/test.c -o $(ROOT_DIR)/a.out
-	@x86_64-wallos-gcc -z separate-code -z max-page-size=4096 -mno-red-zone $(ROOT_DIR)/test2.c -o $(ROOT_DIR)/a2.out
-	@strip $(ROOT_DIR)/a.out
-	@strip $(ROOT_DIR)/a2.out
+# Uncomment below to actually build it. I need to update my libc on a lot of my toolchains, so that's a problem for later.
+# 	@x86_64-wallos-gcc -z separate-code -z max-page-size=4096 -mno-red-zone $(ROOT_DIR)/test.c -o $(ROOT_DIR)/a.out
+# 	@x86_64-wallos-gcc -z separate-code -z max-page-size=4096 -mno-red-zone $(ROOT_DIR)/test2.c -o $(ROOT_DIR)/a2.out
+# 	@strip $(ROOT_DIR)/a.out
+# 	@strip $(ROOT_DIR)/a2.out
 
 # Copy files from ./root to $(OUTPUT_DIR)
 install: build
