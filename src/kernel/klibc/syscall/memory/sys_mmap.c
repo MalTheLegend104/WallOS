@@ -12,6 +12,8 @@
 // I don't have a per-process FD table yet
 // this is a problem for when I actually need it
 int proc_fd_to_vfs(int fd, VFS_FD* out) {
+	(void) fd;
+	(void) out;
 	printf_serial("\r\n[SYSCALL] PROC_FS_TO_VFS CALLED. NOT IMPL.\r\n");
 	return -1;
 }

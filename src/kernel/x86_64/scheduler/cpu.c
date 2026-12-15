@@ -70,7 +70,9 @@ void x86_ap_main() {
 
 	uint32_t apic_id = lapic_read(LAPIC_ID) >> 24;
 	uint32_t logical = x86_percpu_ap_bind(apic_id); // GS now valid
-	x86_percpu_bind_tss((volatile uint64_t*) (uintptr_t) &tss->rsp0); // arch_task_switch keeps this pointed at the running task's kernel stack
+	// This unholy abomination of a line is because we aren't technically supposed to take a pointer to a packed struct member, as it may be misaligned.
+	// This avoids taking the address directly, while acomplishing the same thing
+	x86_percpu_bind_tss((volatile uint64_t*) ((uintptr_t) tss + offsetof(tss_64_t, rsp0))); // arch_task_switch keeps this pointed at the running task's kernel stack
 	cpu_t* self = cpu_current();
 
 	uint64_t hz = calibrate_lapic_timer_with_tsc(bsp_tsc_freq);
@@ -126,7 +128,8 @@ void arch_init_cpus() {
 	// We need to get the APIC from ACPI.
 
 	MADTTable* madt = get_madt();
-	uintptr_t virt_lapic_base = mapSequentialKernelPagesWithFlags(1, madt->lapic_base, BIT_SIZE | BIT_WRITE | BIT_PRESENT | BIT_PCD);
+	// uintptr_t virt_lapic_base = mapSequentialKernelPagesWithFlags(1, madt->lapic_base, BIT_SIZE | BIT_WRITE | BIT_PRESENT | BIT_PCD);
+	uintptr_t virt_lapic_base = mapKernelLocationWithFlags(madt->lapic_base, PAGE_2MB_SIZE, BIT_SIZE | BIT_WRITE | BIT_PRESENT | BIT_PCD);
 	printf_serial("[SMP] Found MADT at %p, identifying CPUs...\r\n", madt);
 
 	set_lapic_base((uint64_t*) virt_lapic_base);
@@ -174,7 +177,7 @@ void arch_init_cpus() {
 	bsp->arch.lapic_ticks_per_ms = lapic_timer_freq / 1000;
 
 	struct tss_64* tss = set_gdt_and_tss();
-	x86_percpu_bind_tss((volatile uint64_t*) (uintptr_t) &tss->rsp0);
+	x86_percpu_bind_tss((volatile uint64_t*) ((uintptr_t) tss + offsetof(tss_64_t, rsp0)));
 
 	// We need to call this after the GS is setup on the BSP and before we enable any APs
 	vmm_enable_smp();

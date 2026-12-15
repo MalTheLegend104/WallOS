@@ -25,6 +25,7 @@
 #ifndef WS_CONFIG_H
 #define WS_CONFIG_H
 
+#include <filesystem/vfs.h>
 #include <input/input_handler.h>
 #include <input/input_text.h>
 #include <klibc/display.h>
@@ -40,10 +41,12 @@
 // We don't support different terminal output types. Strict Code Page 437 :)
 #define SET_TERMINAL_LOCALE
 
-#define ws_internal_get_char_blocking(stream) input_getc()
+#define ws_internal_get_char_blocking(stream)    input_getc()
 #define ws_internal_get_char_nonblocking(stream) input_getc_nonblocking()
 
-#define CLEAR_ROW display_clear_row()
+#define CLEAR_ROW          display_clear_row()
+#define CLEAR_SCREEN       display_clear()
+#define GET_TERMINAL_WIDTH display_get_chars_per_line()
 
 /* Console Colors */
 #define CUSTOM_WS_COLORS
@@ -60,12 +63,12 @@ void display_set_colors_wrapper(int fg, int bg);
 #define SET_WS_COLORS(a, b) display_set_colors_wrapper(a, b)
 
 #define RESET_CONSOLE display_set_colors_default()
-#endif 
+#endif
 
 /* We dont have "regular" cursor control. */
 #define CUSTOM_CURSOR_CONTROL
 #define DISABLE_MALLOC
-
+#define WS_MAX_PATH   VFS_PATH_MAX
 #define COMMAND_LIMIT 64
 
 #endif // WS_CONFIG_H

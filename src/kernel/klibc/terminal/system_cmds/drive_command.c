@@ -1194,12 +1194,11 @@ static void write_help(int argc, char** argv) {
 	printf("Everything after <path> is written as the file's contents.\n");
 }
 
-extern "C" {
-	extern void register_drive_diag_commands();
-}
+extern void register_drive_diag_commands();
+
 
 /** Register every drive/filesystem command with WallShell. Call once during startup. */
-extern "C" void register_drive_commands(void) {
+void register_drive_commands(void) {
 	register_drive_filesystems();
 
 	ws_registerCommand(mount_command);
@@ -1215,7 +1214,7 @@ extern "C" void register_drive_commands(void) {
 	register_drive_diag_commands();
 }
 
-extern "C" void set_initial_cwd(const char* str) {
+void set_initial_cwd(const char* str) {
 	strncpy(cwd, str, sizeof(cwd) - 1);
 	cwd[sizeof(cwd) - 1] = '\0';
 	update_terminal_prefix();

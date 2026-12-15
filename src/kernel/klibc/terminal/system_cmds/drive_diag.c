@@ -1,12 +1,13 @@
-#include <terminal/wall_shell.h>
-#include <string.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <stdint.h>
+#include <string.h>
+#include <terminal/wall_shell.h>
 
-#include <filesystem/wdm.h>
-#include <filesystem/vfs.h>
 #include <filesystem/filesystems.h>
+#include <filesystem/vfs.h>
+#include <filesystem/wdm.h>
+#include <wallos_attributes.h>
 
 /* Max mounts to pull back from filesystem_enumerate_mounts() into a local stack buffer.  */
 #define FS_MOUNT_QUERY_MAX VFS_MOUNT_MAX
@@ -39,19 +40,6 @@ static const char* wdm_strerror(WDM_Status st) {
 	}
 }
 
-// This is the same logic as in drive_command.cpp
-// I'm like 90% sure it's just ASCII already
-static void decode_partition_name(const char* raw, size_t raw_size, char* out, size_t out_size) {
-	const uint8_t* bytes = (const uint8_t*) raw;
-	size_t out_i = 0;
-
-	for (size_t i = 0; i + 1 < raw_size && out_i + 1 < out_size; i += 2) {
-		uint16_t code_unit = (uint16_t) bytes[i] | ((uint16_t) bytes[i + 1] << 8);
-		if (code_unit == 0) break;
-		out[out_i++] = (code_unit < 0x80) ? (char) code_unit : '?';
-	}
-	out[out_i] = '\0';
-}
 int drive_info_cmd(int argc, char** argv) {
 	// Since this is a "subcommand" we don't necessarily have the same ease of parsing
 	// Means we have to manually parse instead, will likely update wallshell in the future for this...
@@ -70,7 +58,7 @@ int drive_info_cmd(int argc, char** argv) {
 	uint32_t fetched = total < 16 ? total : 16;
 	WDM_Enumerate(handles, fetched, &total);
 
-	// Specific Drive Requested 
+	// Specific Drive Requested
 	// Accepts a plain 'N' index, or an 'N:M' partition address
 	if (has_index) {
 		WDM_DriveHandle h;
@@ -91,11 +79,11 @@ int drive_info_cmd(int argc, char** argv) {
 		printf("Drive %s:\n", argv[1]);
 		printf("\tModel:           %s\n", info.model);
 		printf("\tSerial:          %s\n", info.serial);
-		printf("\tSectors:         %llu\n", (unsigned long long)info.sector_count);
+		printf("\tSectors:         %llu\n", (unsigned long long) info.sector_count);
 		printf("\tSector size:     %u B\n", info.sector_size);
 		printf("\tPhysical sector: %u B\n", info.physical_sector);
 		printf("\tOptimal xfer:    %u sectors\n", info.optimal_xfer);
-		printf("\tCapacity:        ~%llu MB\n", (unsigned long long)capacity_mb);
+		printf("\tCapacity:        ~%llu MB\n", (unsigned long long) capacity_mb);
 		printf("\tRemovable:       %s\n", info.removable ? "yes" : "no");
 		printf("\tRead-only:       %s\n", info.read_only ? "yes" : "no");
 		printf("\tDMA capable:     %s\n", info.dma_capable ? "yes" : "no");
@@ -117,7 +105,7 @@ int drive_info_cmd(int argc, char** argv) {
 
 		// Print summary, in this form:
 		// ## Model XXXX MB RO/RW (Removable)
-		printf("%-2u  %-19.19s  %6llu MB  %s%s\n", i, info.model, (unsigned long long)capacity_mb, info.read_only ? "RO" : "RW", info.removable ? " (Removable)" : "");
+		printf("%-2u  %-19.19s  %6llu MB  %s%s\n", i, info.model, (unsigned long long) capacity_mb, info.read_only ? "RO" : "RW", info.removable ? " (Removable)" : "");
 	}
 
 	// Mounted drive summary
@@ -140,7 +128,8 @@ int drive_info_cmd(int argc, char** argv) {
 
 // I have ZERO clue what this was ever supposed to do...
 int drive_test_cmd(int argc, char** argv) {
-	(void) argc; (void) argv;
+	(void) argc;
+	(void) argv;
 	return 0;
 }
 
@@ -211,7 +200,7 @@ static int wdm_partitions_cmd(int argc, char** argv) {
 		// Size on its own line
 		if (have_info) {
 			uint64_t capacity_mb = (info.sector_count * info.sector_size) / (1024 * 1024);
-			printf("\tSize:        %llu MB\n", (unsigned long long)capacity_mb);
+			printf("\tSize:        %llu MB\n", (unsigned long long) capacity_mb);
 		} else {
 			printf("\tSize:        <info unavailable>\n");
 		}
@@ -244,7 +233,7 @@ static int wdm_partitions_cmd(int argc, char** argv) {
 			// Standardized metadata lines
 			printf("\tType GUID:   %s (%s)\n", type_guid, type_name);
 			printf("\tUnique GUID: %s\n", unique_guid);
-			printf("\tAttributes:  0x%016llx\n", (unsigned long long)meta.attributes);
+			printf("\tAttributes:  0x%016llx\n", (unsigned long long) meta.attributes);
 		}
 
 		printf("\n");
@@ -317,7 +306,9 @@ static int wdm_trim_cmd(int argc, char** argv) {
 	}
 
 	printf("Trimmed %llu sector(s) starting at LBA %llu on drive %s.\n",
-		(unsigned long long) count64, (unsigned long long) lba, argv[1]);
+		   (unsigned long long) count64,
+		   (unsigned long long) lba,
+		   argv[1]);
 	return 0;
 }
 
@@ -348,12 +339,12 @@ int drive_cmd(int argc, char** argv) {
 	const char* sub = argv[1];
 
 	// Shift so each subcommand handler sees its own name at argv[0], same convention as if it had been invoked directly.
-	if (strcmp(sub, "info") == 0)       return drive_info_cmd(argc - 1, argv + 1);
-	if (strcmp(sub, "test") == 0)       return drive_test_cmd(argc - 1, argv + 1);
-	if (strcmp(sub, "probe") == 0)      return wdm_probe_cmd(argc - 1, argv + 1);
+	if (strcmp(sub, "info") == 0) return drive_info_cmd(argc - 1, argv + 1);
+	if (strcmp(sub, "test") == 0) return drive_test_cmd(argc - 1, argv + 1);
+	if (strcmp(sub, "probe") == 0) return wdm_probe_cmd(argc - 1, argv + 1);
 	if (strcmp(sub, "partitions") == 0) return wdm_partitions_cmd(argc - 1, argv + 1);
-	if (strcmp(sub, "flush") == 0)      return wdm_flush_cmd(argc - 1, argv + 1);
-	if (strcmp(sub, "trim") == 0)       return wdm_trim_cmd(argc - 1, argv + 1);
+	if (strcmp(sub, "flush") == 0) return wdm_flush_cmd(argc - 1, argv + 1);
+	if (strcmp(sub, "trim") == 0) return wdm_trim_cmd(argc - 1, argv + 1);
 
 	printf("Error: unknown drive subcommand '%s'.\n", sub);
 	print_drive_usage();
@@ -366,10 +357,10 @@ int drive_cmd(int argc, char** argv) {
 // I really need a way to deal with subcommands
 // didnt think of it when rewriting wallshell
 static const ws_command_argument_t drive_args[] = {
-	{ WS_ARG_TYPE_GENERIC, true,  "subcommand", NULL, "info, test, probe, partitions, flush, trim." },
-	{ WS_ARG_TYPE_GENERIC, false, "arg1",       NULL, "Subcommand-specific argument (usually a device address: 'N' or 'N:M', see 'drive' with no args)." },
-	{ WS_ARG_TYPE_GENERIC, false, "arg2",       NULL, "Subcommand-specific argument (e.g. LBA for 'trim')." },
-	{ WS_ARG_TYPE_GENERIC, false, "arg3",       NULL, "Subcommand-specific argument (e.g. count for 'trim')." },
+	{WS_ARG_TYPE_GENERIC, true, "subcommand", NULL, "info, test, probe, partitions, flush, trim."},
+	{WS_ARG_TYPE_GENERIC, false, "arg1", NULL, "Subcommand-specific argument (usually a device address: 'N' or 'N:M', see 'drive' with no args)."},
+	{WS_ARG_TYPE_GENERIC, false, "arg2", NULL, "Subcommand-specific argument (e.g. LBA for 'trim')."},
+	{WS_ARG_TYPE_GENERIC, false, "arg3", NULL, "Subcommand-specific argument (e.g. count for 'trim')."},
 };
 static const ws_command_t drive_command = {
 	.command_name = "drive",
@@ -379,11 +370,13 @@ static const ws_command_t drive_command = {
 	.main_func = drive_cmd,
 	.env_func = NULL,
 	.help_func = NULL,
-	.major = 0, .minor = 0, .patch = 0,
+	.major = 0,
+	.minor = 0,
+	.patch = 0,
 	.arguments = drive_args,
 	.arguments_count = sizeof(drive_args) / sizeof(drive_args[0]),
 };
 
-extern "C" void register_drive_diag_commands(void) {
+void register_drive_diag_commands(void) {
 	ws_registerCommand(drive_command);
 }

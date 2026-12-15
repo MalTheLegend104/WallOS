@@ -54,11 +54,18 @@ void ioapic_init(MADTTable* madt) {
 		printf_serial("[IOAPIC] Mapping IOAPIC: phys=0x%x (aligned to 0x%x, offset 0x%x)\r\n", phys_addr, phys_base, offset);
 
 		// Map the aligned base address
-		uintptr_t virt_base = mapSequentialKernelPagesWithFlags(
-			1,
+		// uintptr_t virt_base = mapSequentialKernelPagesWithFlags(
+		// 	1,
+		// 	phys_base,
+		// 	BIT_SIZE | BIT_WRITE | BIT_PRESENT | BIT_PCD
+		// );
+
+		uintptr_t virt_base = mapKernelLocationWithFlags(
 			phys_base,
+			PAGE_2MB_SIZE,
 			BIT_SIZE | BIT_WRITE | BIT_PRESENT | BIT_PCD
 		);
+
 
 		dev->mmio_base = virt_base + offset;
 

@@ -37,13 +37,17 @@
 
 #include <acpi/acpi_api.h>
 #include <drivers/usb/class/hid/hid_common.h>
-#include <system/timer.h>
 
 extern void system_poll_loop(void);
 
 /* Disable unused parameter warnings. This only affects this file. */
-#ifdef __GNUC__
+/* clang also defines __GNUC__, so it has to be checked first. */
+#if defined(__clang__)
+#pragma clang diagnostic ignored "-Wunused-parameter"
+#elif defined(__GNUC__)
 #pragma GCC diagnostic ignored "-Wunused-parameter"
+#elif defined(_MSC_VER)
+#pragma warning(disable : 4100)
 #endif
 
 // ------------------------------------------------------------------------------------------------
@@ -89,8 +93,10 @@ char* ws_internal_strcat_c(char* string, char c, size_t size) {
 char* ws_internal_insert_c(char* string, size_t buf_size, char c, size_t position) {
 	size_t current_length = strlen(string);
 	if (current_length + 1 >= buf_size) return string;
+	if (position == 0 || position > current_length + 1) return string;
 
-	for (size_t i = current_length; i > position - 1; i--) {
+	// Shift the tail (including the null terminator) one to the right.
+	for (size_t i = current_length + 1; i > position - 1; i--) {
 		string[i] = string[i - 1];
 	}
 	string[position - 1] = c;
@@ -129,19 +135,32 @@ bool ws_internal_startsWith(const char* str, const char* prefix) {
 // ------------------------------------------------------------------------------------------------
 /* The shell owns a single CWD so that commands don't each have to keep their own idea of where they are.
  * Commands should resolve user supplied paths with ws_resolvePath(), which handles absolute vs relative, ".", and "..".
+ * WS_MAX_PATH is set in ws_config.h (VFS_PATH_MAX), falling back to the header default.
  */
-
-#ifndef WS_MAX_PATH
-#define WS_MAX_PATH VFS_PATH_MAX
-#endif // WS_MAX_PATH
-
 static char ws_current_working_dir[WS_MAX_PATH] = "/";
+
+#ifdef THREADED_SUPPORT
+ws_mutex_t* cwd_mutex = NULL;
+void ws_internal_cwd_mutex_check() {
+	if (!cwd_mutex) cwd_mutex = ws_createMutex();
+}
+#define CWD_MUTEX_CHECK  ws_internal_cwd_mutex_check()
+#define LOCK_CWD_MUTEX   ws_lockMutex(cwd_mutex)
+#define UNLOCK_CWD_MUTEX ws_unlockMutex(cwd_mutex)
+#else
+#define CWD_MUTEX_CHECK
+#define LOCK_CWD_MUTEX
+#define UNLOCK_CWD_MUTEX
+#endif // THREADED_SUPPORT
 
 /**
  * @brief Get the shell's current working directory.
  *
- * The returned pointer is owned by the shell and stays valid until the next successful ws_setCWD().
+ * The returned pointer is owned by the shell and its contents change on the next successful ws_setCWD().
  * Copy it with ws_copyCWD() if you need to hold onto it.
+ *
+ * @warning With THREADED_SUPPORT, another thread calling ws_setCWD() can modify the buffer while you read it.
+ * Use ws_copyCWD() instead if the CWD can be changed from more than one thread.
  *
  * @return const char* Absolute, normalized path. Never NULL, never empty.
  */
@@ -158,10 +177,13 @@ const char* ws_getCWD(void) { return ws_current_working_dir; }
  */
 size_t ws_copyCWD(char* out, size_t out_size) {
 	if (!out || out_size == 0) return 0;
+	CWD_MUTEX_CHECK;
+	LOCK_CWD_MUTEX;
 	size_t len = strlen(ws_current_working_dir);
 	if (len >= out_size) len = out_size - 1;
 	memcpy(out, ws_current_working_dir, len);
 	out[len] = '\0';
+	UNLOCK_CWD_MUTEX;
 	return len;
 }
 
@@ -172,7 +194,7 @@ size_t ws_copyCWD(char* out, size_t out_size) {
  * Whether the path actually exists is up to the caller.
  *
  * @param path Path to resolve.
- * @param out Destination buffer for the normalized path.
+ * @param out Destination buffer for the normalized path. Must not be the buffer returned by ws_getCWD().
  * @param out_size Size of the destination buffer. Must be at least 2.
  * @return true If the path was resolved.
  * @return false If an argument was invalid, or the result didn't fit in out.
@@ -185,9 +207,15 @@ bool ws_resolvePath(const char* path, char* out, size_t out_size) {
 
 	if (path[0] != '/') {
 		// Relative: anchor to the CWD.
+		CWD_MUTEX_CHECK;
+		LOCK_CWD_MUTEX;
 		size_t cwd_len = strlen(ws_current_working_dir);
-		if (cwd_len + 2 >= sizeof(temp)) return false;
+		if (cwd_len + 2 >= sizeof(temp)) {
+			UNLOCK_CWD_MUTEX;
+			return false;
+		}
 		memcpy(temp, ws_current_working_dir, cwd_len);
+		UNLOCK_CWD_MUTEX;
 		t = cwd_len;
 		if (t == 0 || temp[t - 1] != '/') temp[t++] = '/';
 	} else {
@@ -254,8 +282,24 @@ bool ws_setCWD(const char* path) {
 	size_t len = strlen(resolved);
 	if (len + 1 > sizeof(ws_current_working_dir)) return false;
 
+	CWD_MUTEX_CHECK;
+	LOCK_CWD_MUTEX;
 	memcpy(ws_current_working_dir, resolved, len + 1);
+	UNLOCK_CWD_MUTEX;
 	return true;
+}
+
+/**
+ * @internal
+ * @brief Resets the CWD to "/". Called as part of ws_cleanAll().
+ */
+void ws_internal_cleanCWD() {
+	ws_current_working_dir[0] = '/';
+	ws_current_working_dir[1] = '\0';
+#ifdef THREADED_SUPPORT
+	if (cwd_mutex) ws_destroyMutex(cwd_mutex);
+	cwd_mutex = NULL;
+#endif // THREADED_SUPPORT
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -292,6 +336,29 @@ void ws_internal_cleanStreams() {
 #ifndef CLEAR_ROW
 #define CLEAR_ROW printf("\033[M");
 #endif // CLEAR_ROW
+
+/* Clears the whole screen. Used by the built in `clear` command, and by Ctrl+L when no `clear` command is registered. */
+#ifndef CLEAR_SCREEN
+#ifdef _WIN32
+#define CLEAR_SCREEN system("cls")
+#else
+#define CLEAR_SCREEN printf("\033c")
+#endif // _WIN32
+#endif // CLEAR_SCREEN
+
+/* Used by `help` to lay the command list out in columns.
+ * Define `GET_TERMINAL_WIDTH <expression>` in ws_config.h (e.g. display_get_chars_per_line()).
+ * Otherwise DEFAULT_TERMINAL_WIDTH is used.
+ */
+#ifndef GET_TERMINAL_WIDTH
+#define GET_TERMINAL_WIDTH DEFAULT_TERMINAL_WIDTH
+#endif // GET_TERMINAL_WIDTH
+
+#ifdef PRINTING_NEEDS_FLUSH
+#define WS_FLUSH_OUTPUT fflush(stdout)
+#else
+#define WS_FLUSH_OUTPUT
+#endif // PRINTING_NEEDS_FLUSH
 
 // ------------------------------------------------------------------------------------------------
 // ------------------------------------------------------------------------------------------------
@@ -505,10 +572,8 @@ ws_thread_id_t ws_getThreadID() { return GetCurrentThreadId(); }
 /**
  * @internal
  * @brief Prints the threadID related to the calling thread.
- *
- * @param stream Output stream for fprintf.
  */
-void ws_internal_printThreadID(FILE* stream) { fprintf(stream, "%lu", ws_getThreadID()); }
+void ws_internal_printThreadID() { printf("%lu", (unsigned long) ws_getThreadID()); }
 
 /**
  * @brief Sleep function wrapper.
@@ -560,10 +625,8 @@ ws_thread_id_t ws_getThreadID() { return pthread_self(); }
 /**
  * @internal
  * @brief Prints the threadID related to the calling thread.
- *
- * @param stream Output stream for fprintf.
  */
-void ws_internal_printThreadID(FILE* stream) { fprintf(stream, "%zu", ws_getThreadID()); }
+void ws_internal_printThreadID() { printf("%llu", (unsigned long long) ws_getThreadID()); }
 
 /**
  * @brief Sleep function wrapper.
@@ -624,7 +687,7 @@ ws_atomic_bool_t* ws_createAtomicBool(bool b) {
  */
 void ws_destroyAtomicBool(ws_atomic_bool_t* ab) {
 	if (!ab) return;
-	ws_lockMutex(ab->mut);
+	// Destroying a locked mutex is undefined on POSIX.
 	ws_destroyMutex(ab->mut);
 	free(ab);
 }
@@ -679,7 +742,7 @@ void ws_setThreadName(char* name) {
 		thread_map = temp;
 		thread_map_size++;
 	}
-	char* thread_name = calloc(strlen(name), sizeof(char));
+	char* thread_name = calloc(strlen(name) + 1, sizeof(char));
 	if (!thread_name) {
 		ws_unlockMutex(thread_map_mut);
 		return;
@@ -717,13 +780,14 @@ void ws_removeThreadName(const char* name) {
 		return;
 	} // This should be impossible.
 
-	for (int i = 0; i < thread_map_current; i++) {
-		if (strcmp(thread_map[thread_map_current].name, name) == 0) {
-			free(thread_map[thread_map_current].name);
-			for (int j = i; j < thread_map_current - 1; j++) {
-				thread_map[j].id = thread_map[j + 1].id;
-				thread_map[j].name = thread_map[j + 1].name;
+	for (size_t i = 0; i < thread_map_current; i++) {
+		if (strcmp(thread_map[i].name, name) == 0) {
+			free(thread_map[i].name);
+			for (size_t j = i; j + 1 < thread_map_current; j++) {
+				thread_map[j] = thread_map[j + 1];
 			}
+			thread_map_current--;
+			thread_map[thread_map_current].name = NULL;
 			ws_unlockMutex(thread_map_mut);
 			return;
 		}
@@ -742,13 +806,13 @@ void ws_printThreadID() {
 	}
 	ws_lockMutex(thread_map_mut);
 	ws_thread_id_t cur = ws_getThreadID();
-	for (int i = 0; i < thread_map_current; i++) {
+	for (size_t i = 0; i < thread_map_current; i++) {
 		if (thread_map[i].id == cur) {
 			printf("%s", thread_map[i].name);
 			goto exit;
 		}
 	}
-	ws_internal_printThreadID(ws_out_stream);
+	ws_internal_printThreadID();
 exit:
 	ws_unlockMutex(thread_map_mut);
 }
@@ -1022,8 +1086,8 @@ void ws_setLoggerColors(ws_logtype_t type, ws_fg_color_t fg, ws_bg_color_t bg) {
 			break;
 		}
 		case WS_INFO: {
-			warn_colors.foreground = fg;
-			warn_colors.background = bg;
+			info_colors.foreground = fg;
+			info_colors.background = bg;
 			break;
 		}
 		case WS_DEBUG: {
@@ -1059,9 +1123,10 @@ void ws_internal_cleanLogger() {
 	if (logging_mutex) ws_destroyMutex(logging_mutex);
 	if (thread_map_mut) ws_destroyMutex(thread_map_mut);
 	logging_mutex = NULL;
+	thread_map_mut = NULL;
 	printThreadID = true;
 	if (thread_map) {
-		for (int i = 0; i < thread_map_current; i++) {
+		for (size_t i = 0; i < thread_map_current; i++) {
 			free(thread_map[i].name);
 		}
 		free(thread_map);
@@ -1109,16 +1174,14 @@ void ws_internal_cleanCommands() {
 	commands = NULL;
 	command_size = 0;
 #else
-	for (int i = 0; i < current_command_spot; i++) {
-		commands[current_command_spot] = (ws_command_t) {0};
+	for (size_t i = 0; i < current_command_spot; i++) {
+		commands[i] = (ws_command_t) {0};
 	}
 	command_size = COMMAND_LIMIT;
 #endif // DISABLE_MALLOC
 	current_command_spot = 0;
 
-	for (int i = 0; i < PREVIOUS_BUF_SIZE; i++) {
-		memset(previousCommands, 0, MAX_COMMAND_BUF);
-	}
+	memset(previousCommands, 0, sizeof(previousCommands));
 	previous_commands_size = 0;
 }
 
@@ -1169,9 +1232,9 @@ ws_error_t ws_registerCommand(const ws_command_t c) {
  * @param c Command to be deregistered. If it doesn't exist (not already registered), nothing happens.
  */
 void ws_deregisterCommand(const ws_command_t c) {
-	for (int i = 0; i < current_command_spot; i++) {
+	for (size_t i = 0; i < current_command_spot; i++) {
 		if (ws_compareCommands(commands[i], c)) {
-			for (int j = i; j < current_command_spot - 1; j++) {
+			for (size_t j = i; j + 1 < current_command_spot; j++) {
 				// Nothing is allocated through malloc. If something is, it's on the user to free it either before/after calling this.
 				commands[j] = commands[j + 1];
 			}
@@ -1261,9 +1324,9 @@ void ws_internal_context_mutex_check() {
 
 /**
  * @internal
- * @brief Frees/resets whatever is currently stored in the context and re-associates it with a (potentially new) command.
+ * @brief Frees/resets any parsed arguments stored in the context, leaving the command and path alone.
  */
-void ws_internal_context_reset(ws_context_t* ctx, const ws_command_t* command, const char* path) {
+void ws_internal_context_clearArgs(ws_context_t* ctx) {
 #ifndef DISABLE_MALLOC
 	wallshell_argparse_t* current = ctx->head;
 	while (current) {
@@ -1275,13 +1338,25 @@ void ws_internal_context_reset(ws_context_t* ctx, const ws_command_t* command, c
 #else
 	ctx->node_count = 0;
 #endif // DISABLE_MALLOC
-	ctx->command = command;
 	ctx->parsed = false;
-	if (path) {
-		strncpy(ctx->path, path, sizeof(ctx->path) - 1);
-		ctx->path[sizeof(ctx->path) - 1] = '\0';
-	} else {
+}
+
+/**
+ * @internal
+ * @brief Frees/resets whatever is currently stored in the context and re-associates it with a (potentially new) command.
+ *
+ * @param path Full invoked path ("git remote add"). NULL clears it. May be ctx->path itself.
+ */
+void ws_internal_context_reset(ws_context_t* ctx, const ws_command_t* command, const char* path) {
+	ws_internal_context_clearArgs(ctx);
+	ctx->command = command;
+	if (!path) {
 		ctx->path[0] = '\0';
+	} else if (path != ctx->path) {
+		size_t len = strlen(path);
+		if (len >= sizeof(ctx->path)) len = sizeof(ctx->path) - 1;
+		memmove(ctx->path, path, len);
+		ctx->path[len] = '\0';
 	}
 }
 
@@ -1479,9 +1554,7 @@ bool ws_internal_parseBoolToken(const char* token) {
 bool ws_parse_args(ws_context_t* ctx, int argc, char** argv) {
 	if (!ctx || !ctx->command) return false;
 	const ws_command_t* cmd = ctx->command;
-	char saved_path[MAX_COMMAND_BUF];
-	memcpy(saved_path, ctx->path, sizeof(saved_path));
-	ws_internal_context_reset(ctx, cmd, saved_path);
+	ws_internal_context_clearArgs(ctx);
 
 	size_t generic_seen = 0;
 	for (int i = 1; i < argc; i++) {
@@ -1620,18 +1693,36 @@ double ws_get_double(const ws_context_t* ctx, const char* name) {
 	return node->d;
 }
 
+// ------------------------------------------------------------------------------------------------
+// ------------------------------------------------------------------------------------------------
+// Command Lookup & Subcommands
+// ------------------------------------------------------------------------------------------------
+// ------------------------------------------------------------------------------------------------
+/**
+ * @internal
+ * @brief Checks a command's name and aliases against name.
+ */
 static bool ws_internal_matchesName(const ws_command_t* cmd, const char* name) {
 	if (cmd->command_name && strcmp(cmd->command_name, name) == 0) return true;
+	if (!cmd->aliases) return false;
 	for (uint8_t i = 0; i < cmd->alias_count; i++) {
 		if (cmd->aliases[i] && strcmp(cmd->aliases[i], name) == 0) return true;
 	}
 	return false;
 }
 
+/**
+ * @internal
+ * @brief True if the command has something to run (as opposed to a pure "group" of subcommands).
+ */
 static bool ws_internal_hasFunction(const ws_command_t* cmd) {
 	return cmd->main_void || cmd->main_func || cmd->env_func;
 }
 
+/**
+ * @internal
+ * @brief Finds a direct subcommand of cmd by name or alias. Returns NULL if none match.
+ */
 static const ws_command_t* ws_internal_findSubcommand(const ws_command_t* cmd, const char* name) {
 	if (!cmd->subcommands) return NULL;
 	for (size_t i = 0; i < cmd->subcommands_count; i++) {
@@ -1640,6 +1731,10 @@ static const ws_command_t* ws_internal_findSubcommand(const ws_command_t* cmd, c
 	return NULL;
 }
 
+/**
+ * @internal
+ * @brief Finds a registered (top level) command by name or alias. Returns NULL if none match.
+ */
 const ws_command_t* ws_internal_findCommand(const char* name) {
 	for (size_t i = 0; i < current_command_spot; i++) {
 		if (ws_internal_matchesName(&commands[i], name)) return &commands[i];
@@ -1647,10 +1742,18 @@ const ws_command_t* ws_internal_findCommand(const char* name) {
 	return NULL;
 }
 
+/**
+ * @internal
+ * @brief Appends a space separated word to a path buffer, truncating if needed.
+ */
 static void ws_internal_pathAppend(char* path, size_t size, const char* str) {
+	if (!str) return;
 	size_t len = strlen(path);
 	if (len + 1 >= size) return;
-	if (len > 0 && len + 2 < size) path[len++] = ' ';
+	if (len > 0) {
+		if (len + 2 >= size) return;
+		path[len++] = ' ';
+	}
 	size_t n = strlen(str);
 	if (len + n >= size) n = size - len - 1;
 	memcpy(path + len, str, n);
@@ -1662,13 +1765,13 @@ static void ws_internal_pathAppend(char* path, size_t size, const char* str) {
  * @brief Walks argv down through nested subcommands.
  *
  * On return, *argv[0] is the name token of the deepest matched command, so the result can be dispatched and parsed exactly like a top level command.
- * `path` holds the canonical full name.
+ * `path` holds the canonical full name (aliases are replaced by the real command names).
  * Stops at the first token that is a flag or doesn't match a subcommand.
  */
 static const ws_command_t* ws_internal_resolveSubcommand(const ws_command_t* cmd, int* argc, char*** argv, char* path, size_t path_size) {
 	path[0] = '\0';
 	ws_internal_pathAppend(path, path_size, cmd->command_name);
-	while (*argc > 1 && cmd->subcommands_count > 0 && (*argv)[1][0] != '-') {
+	while (*argc > 1 && cmd->subcommands && cmd->subcommands_count > 0 && (*argv)[1][0] != '-') {
 		const ws_command_t* sub = ws_internal_findSubcommand(cmd, (*argv)[1]);
 		if (!sub) break;
 		cmd = sub;
@@ -1679,12 +1782,35 @@ static const ws_command_t* ws_internal_resolveSubcommand(const ws_command_t* cmd
 	return cmd;
 }
 
+// ------------------------------------------------------------------------------------------------
+// ------------------------------------------------------------------------------------------------
+// Help Output
+// ------------------------------------------------------------------------------------------------
+// ------------------------------------------------------------------------------------------------
 /**
- * @brief Prints a consistent, auto-generated help entry for a command based on its registered ws_command_argument_t list.
- * @see wall_shell.h for full documentation.
+ * @internal
+ * @brief Prints a single entry of the "Required:"/"Optional:" sections.
+ */
+static void ws_internal_printArgEntry(const ws_command_argument_t* arg) {
+	ws_setConsoleColors((ws_color_t) {WS_FG_GREEN, WS_BG_DEFAULT});
+	if (arg->type == WS_ARG_TYPE_GENERIC) {
+		printf("  %-16s", arg->name);
+	} else if (arg->shortform) {
+		printf("  --%s, -%s", ws_internal_stripDashes(arg->name), ws_internal_stripDashes(arg->shortform));
+	} else {
+		printf("  --%s", ws_internal_stripDashes(arg->name));
+	}
+	if (arg->description) printf("  %s", arg->description);
+	printf("\n");
+}
+
+/**
+ * @internal
+ * @brief Auto-generated help for a command, using `path` ("git remote add") as its displayed name.
  */
 void ws_internal_printHelp(const ws_command_t* command, const char* path) {
 	if (!command) return;
+	if (!path || !path[0]) path = command->command_name ? command->command_name : "";
 
 	ws_setConsoleColors((ws_color_t) {WS_FG_RED, WS_BG_DEFAULT});
 	printf("\n%s", path);
@@ -1692,13 +1818,26 @@ void ws_internal_printHelp(const ws_command_t* command, const char* path) {
 		printf(" (v%u.%u.%u)", command->major, command->minor, command->patch);
 	}
 	printf("\n");
+	if (command->description) {
+		ws_setConsoleColors(ws_getDefaultColors());
+		printf("%s\n", command->description);
+	}
 
 	// Usage line.
 	ws_setConsoleColors((ws_color_t) {WS_FG_CYAN, WS_BG_DEFAULT});
 	printf("Usage: %s", path);
-	if (command->subcommands_count > 0) {
+	if (command->subcommands && command->subcommands_count > 0) {
 		printf(ws_internal_hasFunction(command) ? " [subcommand]" : " <subcommand>");
 	}
+	for (size_t i = 0; i < command->arguments_count; i++) {
+		const ws_command_argument_t* arg = &command->arguments[i];
+		if (arg->type == WS_ARG_TYPE_GENERIC) {
+			printf(arg->required ? " <%s>" : " [%s]", arg->name);
+		} else {
+			printf(arg->required ? " --%s" : " [--%s]", ws_internal_stripDashes(arg->name));
+		}
+	}
+	printf("\n");
 
 	if (command->alias_count > 0 && command->aliases) {
 		ws_setConsoleColors((ws_color_t) {WS_FG_YELLOW, WS_BG_DEFAULT});
@@ -1722,51 +1861,40 @@ void ws_internal_printHelp(const ws_command_t* command, const char* path) {
 		}
 	}
 
-	bool printed_required_header = false, printed_optional_header = false;
+	bool printed_header = false;
 	for (size_t i = 0; i < command->arguments_count; i++) {
-		const ws_command_argument_t* arg = &command->arguments[i];
-		if (!arg->required) continue;
-		if (!printed_required_header) {
+		if (!command->arguments[i].required) continue;
+		if (!printed_header) {
 			ws_setConsoleColors((ws_color_t) {WS_FG_YELLOW, WS_BG_DEFAULT});
 			printf("\nRequired:\n");
-			printed_required_header = true;
+			printed_header = true;
 		}
-		ws_setConsoleColors((ws_color_t) {WS_FG_GREEN, WS_BG_DEFAULT});
-		if (arg->type == WS_ARG_TYPE_GENERIC) {
-			printf("  %-16s", arg->name);
-		} else if (arg->shortform) {
-			printf("  --%s, -%s", ws_internal_stripDashes(arg->name), ws_internal_stripDashes(arg->shortform));
-		} else {
-			printf("  --%s", ws_internal_stripDashes(arg->name));
-		}
-		if (arg->description) printf("  %s", arg->description);
-		printf("\n");
+		ws_internal_printArgEntry(&command->arguments[i]);
 	}
 
+	printed_header = false;
 	for (size_t i = 0; i < command->arguments_count; i++) {
-		const ws_command_argument_t* arg = &command->arguments[i];
-		if (arg->required) continue;
-		if (!printed_optional_header) {
+		if (command->arguments[i].required) continue;
+		if (!printed_header) {
 			ws_setConsoleColors((ws_color_t) {WS_FG_YELLOW, WS_BG_DEFAULT});
 			printf("\nOptional:\n");
-			printed_optional_header = true;
+			printed_header = true;
 		}
-		ws_setConsoleColors((ws_color_t) {WS_FG_GREEN, WS_BG_DEFAULT});
-		if (arg->type == WS_ARG_TYPE_GENERIC) {
-			printf("  %-16s", arg->name);
-		} else if (arg->shortform) {
-			printf("  --%s, -%s", ws_internal_stripDashes(arg->name), ws_internal_stripDashes(arg->shortform));
-		} else {
-			printf("  --%s", ws_internal_stripDashes(arg->name));
-		}
-		if (arg->description) printf("  %s", arg->description);
-		printf("\n");
+		ws_internal_printArgEntry(&command->arguments[i]);
 	}
 
 	ws_setConsoleColors(ws_getDefaultColors());
 	printf("\n");
 }
 
+/**
+ * @brief Prints a consistent, auto-generated help entry for a command based on its registered ws_command_argument_t list.
+ *
+ * If called while `command` is the one being dispatched (e.g. from inside its help_func), the full invoked path
+ * ("git remote add") is used as the name. Otherwise the command's own name is used.
+ *
+ * @see wall_shell.h for full documentation.
+ */
 void ws_printCommandHelp(const ws_command_t* command) {
 	if (!command) return;
 	const ws_context_t* ctx = ws_getCurrentContext();
@@ -1776,7 +1904,7 @@ void ws_printCommandHelp(const ws_command_t* command) {
 
 /**
  * @internal
- * @brief Runs the help_func for a command if it has one, otherwise falls back to ws_printCommandHelp().
+ * @brief Runs the help_func for a command if it has one, otherwise falls back to the auto-generated help.
  */
 void ws_internal_showCommandHelp(const ws_command_t* command, const char* path, int argc, char** argv) {
 	if (command->help_func) {
@@ -1788,11 +1916,29 @@ void ws_internal_showCommandHelp(const ws_command_t* command, const char* path, 
 
 /**
  * @internal
- * @brief Checks argv (skipping argv[0], the command name) for a bare "--help"/"-h" token.
+ * @brief Checks argv (skipping argv[0], the command name) for a "--help"/"-h" token used as an option.
+ *
+ * Tokens that are the value of another argument (`cmd --message -h`) are skipped, using the same rules as ws_parse_args().
+ * If the command defines its own `--help` or `-h` argument, WallShell leaves it alone and the command handles it.
  */
-bool ws_internal_wantsHelp(int argc, char** argv) {
+bool ws_internal_wantsHelp(const ws_command_t* command, int argc, char** argv) {
 	for (int i = 1; i < argc; i++) {
-		if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) return true;
+		const char* token = argv[i];
+		if (token[0] != '-' || token[1] == '\0') continue;
+
+		const ws_command_argument_t* arg = ws_internal_findNamedArg(command, token);
+		if (!arg) {
+			if (strcmp(token, "--help") == 0 || strcmp(token, "-h") == 0) return true;
+			continue;
+		}
+
+		// Skip over the value of the argument so it's never mistaken for an option.
+		if (arg->type == WS_ARG_TYPE_FLAG) continue;
+		if (arg->type == WS_ARG_TYPE_BOOL) {
+			if (i + 1 < argc && ws_internal_isBoolToken(argv[i + 1])) i++;
+			continue;
+		}
+		i++;
 	}
 	return false;
 }
@@ -1802,31 +1948,25 @@ bool ws_internal_wantsHelp(int argc, char** argv) {
 // Basic Built-In Commands
 // ------------------------------------------------------------------------------------------------
 // ------------------------------------------------------------------------------------------------
-
+#ifndef NO_CLEAR_COMMAND
 /* Internal clear command */
-// const char* clear_aliases[] = { "clr", "cls" };
+const char* const clear_aliases[] = {"clr", "cls"};
 
 /**
  * @internal
  * @brief Clear function main command
  */
 int clearMain(void) {
-#ifdef _WIN32
-	// Windows being windows, some escape characters don't work normally in like 2/3 of the terminals
-	// This is especially evident in things spawned by AllocConsole()
-	system("cls");
-#else
-	// Unix is much nicer
-	printf("\033c");
-#endif
+	CLEAR_SCREEN;
 	// Sometimes clearing the screen results in the colors getting reset.
 	ws_internal_updateColors();
 	return 0;
 }
+#endif // NO_CLEAR_COMMAND
 
 /* Internal help command */
 const ws_command_argument_t help_args[] = {
-	{WS_ARG_TYPE_GENERIC, false, "command", NULL, "Command to show detailed help for."},
+	{WS_ARG_TYPE_GENERIC, false, "command", NULL, "Command (and optionally its subcommands) to show detailed help for."},
 	{WS_ARG_TYPE_STRING, false, "--search", "-s", "Lists all commands and aliases that start with <string>."},
 };
 
@@ -1838,14 +1978,14 @@ void helpSearch(const char* str) {
 	ws_setConsoleColors((ws_color_t) {WS_FG_YELLOW, WS_BG_DEFAULT});
 	printf("List of commands starting with \"%s\": (A) indicates an alias.\n", str);
 	ws_setConsoleColors(ws_getDefaultColors());
-	for (int i = 0; i < current_command_spot; i++) {
+	for (size_t i = 0; i < current_command_spot; i++) {
 		ws_setConsoleColors((ws_color_t) {WS_FG_BRIGHT_GREEN, WS_BG_DEFAULT});
 		if (commands[i].command_name && ws_internal_startsWith(commands[i].command_name, str)) {
 			printf("\t%s\n", commands[i].command_name);
 		}
 
 		// Check aliases for a match
-		for (uint8_t alias_idx = 0; alias_idx < commands[i].alias_count; alias_idx++) {
+		for (uint8_t alias_idx = 0; commands[i].aliases && alias_idx < commands[i].alias_count; alias_idx++) {
 			if (commands[i].aliases[alias_idx] && ws_internal_startsWith(commands[i].aliases[alias_idx], str)) {
 				printf("\t%s (A)\n", commands[i].aliases[alias_idx]);
 			}
@@ -1856,12 +1996,52 @@ void helpSearch(const char* str) {
 
 /**
  * @internal
+ * @brief Prints every registered command name in as many columns as fit the terminal width.
+ */
+static void ws_internal_printCommandColumns() {
+	size_t max_name_length = 0;
+	for (size_t i = 0; i < current_command_spot; i++) {
+		if (!commands[i].command_name) continue;
+		size_t length = strlen(commands[i].command_name);
+		if (length > max_name_length) max_name_length = length;
+	}
+
+	// Space between columns.
+	const size_t column_spacing = 2;
+	int terminal_width = GET_TERMINAL_WIDTH;
+	if (terminal_width <= 0) terminal_width = DEFAULT_TERMINAL_WIDTH;
+
+	// Determine how many columns fit
+	const size_t column_width = max_name_length + column_spacing;
+	size_t column_count = (size_t) terminal_width / column_width;
+	if (column_count < 1) column_count = 1;
+
+	size_t printed = 0;
+	for (size_t i = 0; i < current_command_spot; i++) {
+		if (!commands[i].command_name) continue;
+
+		const bool last_column = (printed % column_count) == column_count - 1;
+		printf("%s", commands[i].command_name);
+
+		if (last_column) printf("\n");
+		else printf("%*s", (int) (column_width - strlen(commands[i].command_name)), "");
+
+		printed++;
+	}
+
+	// Make sure the final row gets a newline.
+	if (printed > 0 && printed % column_count != 0) printf("\n");
+}
+
+/**
+ * @internal
  * @brief Help function main command
+ *
+ * `help <command> [subcommand...]` walks down into subcommands, e.g. `help git remote add`.
  */
 int helpMain(int argc, char** argv) {
-	ws_context_t* ctx = ws_getCurrentContext();
-
-	if (argc > 2 && argv[1][0] != '-') {
+	// help <command> [subcommand...]
+	if (argc > 1 && argv[1][0] != '-') {
 		const ws_command_t* top = ws_internal_findCommand(argv[1]);
 		if (!top) {
 			ws_internal_argError("Help command not found for: %s", argv[1]);
@@ -1879,21 +2059,11 @@ int helpMain(int argc, char** argv) {
 		return 0;
 	}
 
+	ws_context_t* ctx = ws_getCurrentContext();
 	if (!ws_parse_args(ctx, argc, argv)) return 1;
 
 	if (ws_has_arg(ctx, "search")) {
 		helpSearch(ws_get_string(ctx, "search"));
-		return 0;
-	}
-
-	if (ws_has_arg(ctx, "command")) {
-		const char* name = ws_get_generic(ctx, "command");
-		const ws_command_t* found = ws_internal_findCommand(name);
-		if (!found) {
-			ws_internal_argError("Help command not found for: %s", name);
-			return 0;
-		}
-		ws_internal_showCommandHelp(found, found->command_name, argc - 1, argv + 1);
 		return 0;
 	}
 
@@ -1904,50 +2074,7 @@ int helpMain(int argc, char** argv) {
 	printf("All commands:\n");
 
 	ws_setConsoleColors((ws_color_t) {WS_FG_BRIGHT_GREEN, WS_BG_DEFAULT});
-
-	// Find the longest command name.
-	int max_name_length = 0;
-	// int command_count = 0;
-
-	for (size_t i = 0; i < current_command_spot; i++) {
-
-		if (!commands[i].command_name)
-			continue;
-
-		int length = strlen(commands[i].command_name);
-
-		if (length > max_name_length) max_name_length = length;
-
-		// command_count++;
-	}
-
-	// Space between columns.
-	const int column_spacing = 2;
-	const int terminal_width = display_get_chars_per_line();
-
-	// Determine how many columns fit
-	const int column_width = max_name_length + column_spacing;
-	int column_count = terminal_width / column_width;
-
-	if (column_count < 1) column_count = 1;
-
-	int printed = 0;
-
-	for (int i = 0; i < current_command_spot; i++) {
-		if (!commands[i].command_name) continue;
-
-		const bool last_column = (printed % column_count) == column_count - 1;
-		printf("%s", commands[i].command_name);
-
-		if (last_column) printf("\n");
-		else printf("%*s", column_width - strlen(commands[i].command_name), "");
-
-		printed++;
-	}
-
-	// Make sure the final row gets a newline.
-	if (printed > 0 && printed % column_count != 0) printf("\n");
-
+	ws_internal_printCommandColumns();
 	printf("\n");
 	ws_setConsoleColors(ws_getDefaultColors());
 	return 0;
@@ -2394,25 +2521,140 @@ static bool ws_internal_hasUnmatchedQuotes(const char* str) {
 	return (quote_count % 2) != 0;
 }
 
-/**
- * @brief Execute a command with the provided buffer.
- * @param command Buffer containing the command to execute.
- * @return WS_OUT_OF_MEMORY if malloc/realloc fails, or WS_NO_ERROR.
+/* Dispatch bookkeeping, so a command can call ws_executeCommand() itself.
+ * Both are only written by the thread holding the context mutex.
  */
-ws_error_t ws_executeCommand(char* command) {
-	if (!command) {
-		return WS_NO_ERROR;
+static size_t ws_internal_dispatch_depth = 0;
+#ifdef THREADED_SUPPORT
+static ws_thread_id_t ws_internal_dispatch_owner;
+#endif // THREADED_SUPPORT
+
+/**
+ * @internal
+ * @brief True if the calling thread is already inside a command dispatched by WallShell.
+ */
+static bool ws_internal_isNestedDispatch() {
+	if (ws_internal_dispatch_depth == 0) return false;
+#ifdef THREADED_SUPPORT
+	return ws_internal_dispatch_owner == ws_getThreadID();
+#else
+	return true;
+#endif // THREADED_SUPPORT
+}
+
+/**
+ * @internal
+ * @brief Resolves subcommands, then runs the command (or its help) using the global context.
+ * The caller must own the context.
+ */
+static void ws_internal_dispatch(const ws_command_t* top, int argc, char** argv) {
+	ws_context_t* ctx = &ws_internal_current_context;
+
+	// Work on copies so the caller can still free the original argv.
+	// The path is resolved straight into the context so it doesn't need another MAX_COMMAND_BUF on the stack.
+	int cmd_argc = argc;
+	char** cmd_argv = argv;
+	const ws_command_t* found = ws_internal_resolveSubcommand(top, &cmd_argc, &cmd_argv, ctx->path, sizeof(ctx->path));
+	ws_internal_context_reset(ctx, found, ctx->path);
+
+	if (ws_internal_wantsHelp(found, cmd_argc, cmd_argv)) {
+		ws_internal_showCommandHelp(found, ctx->path, cmd_argc, cmd_argv);
+	} else if (!ws_internal_hasFunction(found)) {
+		// A pure "group" command: nothing to run, so point the user at its subcommands.
+		if (cmd_argc > 1 && cmd_argv[1][0] != '-') {
+			ws_internal_argError("\"%s\" has no subcommand \"%s\".", ctx->path, cmd_argv[1]);
+		}
+		ws_internal_showCommandHelp(found, ctx->path, cmd_argc, cmd_argv);
+	} else {
+		int result;
+		if (found->env_func) {
+			result = found->env_func(cmd_argc, cmd_argv, envp);
+		} else if (found->main_func) {
+			result = found->main_func(cmd_argc, cmd_argv);
+		} else {
+			result = found->main_void();
+		}
+
+		if (result != 0) {
+			// If the command function returns a non-zero value, it may indicate an error
+			ws_setConsoleColors((ws_color_t) {WS_FG_BRIGHT_RED, WS_BG_DEFAULT});
+			printf("Command exited with code: %d\n", result);
+		}
+	}
+}
+
+/**
+ * @internal
+ * @brief Runs a command from inside another command.
+ */
+static void ws_internal_runNested(const ws_command_t* top, int argc, char** argv) {
+	ws_context_t saved = ws_internal_current_context;
+	// Detach the outer argument list so the inner command's reset doesn't free it.
+#ifdef DISABLE_MALLOC
+	ws_internal_current_context.node_count = 0;
+#else
+	ws_internal_current_context.head = NULL;
+#endif // DISABLE_MALLOC
+
+	ws_internal_dispatch_depth++;
+	ws_internal_dispatch(top, argc, argv);
+	ws_internal_dispatch_depth--;
+
+	ws_internal_context_clearArgs(&ws_internal_current_context);
+	ws_internal_current_context = saved;
+}
+
+/**
+ * @internal
+ * @brief Runs a command, taking ownership of the global context for the duration.
+ */
+static void ws_internal_runCommand(const ws_command_t* top, int argc, char** argv) {
+	if (ws_internal_isNestedDispatch()) {
+		// We already hold the context (and its mutex) further up this thread's stack.
+		ws_internal_runNested(top, argc, argv);
+		return;
 	}
 
-	// Tokenizing writes into the buffer, so we have to work on a private copy
-	// Callers may pass string literals
+	CONTEXT_MUTEX_CHECK;
+	LOCK_CONTEXT_MUTEX;
+#ifdef THREADED_SUPPORT
+	ws_internal_dispatch_owner = ws_getThreadID();
+#endif // THREADED_SUPPORT
+	ws_internal_dispatch_depth = 1;
+
+	ws_internal_dispatch(top, argc, argv);
+
+	ws_internal_dispatch_depth = 0;
+	ws_internal_context_reset(&ws_internal_current_context, NULL, NULL);
+	UNLOCK_CONTEXT_MUTEX;
+}
+
+/**
+ * @brief Execute a command.
+ *
+ * The command is copied into an internal buffer before being tokenized, so string literals are fine to pass.
+ * Subcommands are resolved here, so `ws_executeCommand("git remote add origin x")` dispatches straight to `add`.
+ * It's safe to call from inside a running command. The calling command's context is restored once the inner one returns.
+ *
+ * @param command Command line to execute.
+ * @retval WS_OUT_OF_MEMORY Memory allocation (malloc/realloc) failed.
+ * @retval WS_UNBALANCED_QUOTES A quote was not closed.
+ * @retval WS_COMMAND_TOO_LONG Command exceeds MAX_COMMAND_BUF.
+ * @retval WS_NO_ERROR No error occurred.
+ */
+ws_error_t ws_executeCommand(const char* command) {
+	if (!command) return WS_NO_ERROR;
+
+	// Tokenizing writes into the buffer, so we have to work on a private copy.
 	char commandBuf[MAX_COMMAND_BUF];
 	size_t len = strlen(command);
 	if (len >= sizeof(commandBuf)) {
-		len = sizeof(commandBuf) - 1;
+		ws_setConsoleColors((ws_color_t) {WS_FG_BRIGHT_RED, WS_BG_DEFAULT});
+		printf("Command too long (max %d characters).\n", MAX_COMMAND_BUF - 1);
+		ws_setConsoleColors(ws_getDefaultColors());
+		return WS_COMMAND_TOO_LONG;
 	}
-	memcpy(commandBuf, command, len);
-	commandBuf[len] = '\0';
+	memcpy(commandBuf, command, len + 1);
 
 	// Before we even parse anything, we need to make sure we don't have an odd number of quotes
 	// Having an odd number means the user didn't close a quote somewhere
@@ -2444,46 +2686,9 @@ ws_error_t ws_executeCommand(char* command) {
 	}
 
 	// Call Command (if it exists)
-
 	const ws_command_t* top = ws_internal_findCommand(argv[0]);
 	if (top) {
-		// Work on copies so the cleanup below still frees the original argv.
-		char path[MAX_COMMAND_BUF];
-		int cmd_argc = argc;
-		char** cmd_argv = argv;
-		const ws_command_t* found = ws_internal_resolveSubcommand(top, &cmd_argc, &cmd_argv, path, sizeof(path));
-
-		CONTEXT_MUTEX_CHECK;
-		LOCK_CONTEXT_MUTEX;
-		ws_internal_context_reset(&ws_internal_current_context, found, path);
-
-		if (ws_internal_wantsHelp(cmd_argc, cmd_argv)) {
-			ws_internal_showCommandHelp(found, path, cmd_argc, cmd_argv);
-		} else if (!ws_internal_hasFunction(found)) {
-			// A pure "group" command
-			// nothing to run, so point the user at its subcommands
-			if (cmd_argc > 1 && cmd_argv[1][0] != '-') {
-				ws_internal_argError("\"%s\" has no subcommand \"%s\".", path, cmd_argv[1]);
-			}
-			ws_internal_printHelp(found, path);
-		} else {
-			int result;
-			if (found->env_func) {
-				result = found->env_func(cmd_argc, cmd_argv, envp);
-			} else if (found->main_func) {
-				result = found->main_func(cmd_argc, cmd_argv);
-			} else {
-				result = found->main_void();
-			}
-
-			if (result != 0) {
-				ws_setConsoleColors((ws_color_t) {WS_FG_BRIGHT_RED, WS_BG_DEFAULT});
-				printf("Command exited with code: %d\n", result);
-			}
-		}
-
-		ws_internal_context_reset(&ws_internal_current_context, NULL, NULL);
-		UNLOCK_CONTEXT_MUTEX;
+		ws_internal_runCommand(top, argc, argv);
 		goto cleanup;
 	}
 
@@ -2521,9 +2726,66 @@ void ws_setConsolePrefix(const char* newPrefix) { prefix = newPrefix; }
 static void ws_internal_redrawLine(const char* buf, size_t position) {
 	CLEAR_ROW;
 	printf("\r%s%s", prefix, buf);
-	for (size_t i = strlen(buf) + 1; i > position; i--) {
-		ws_moveCursor(WS_CURSOR_LEFT);
+	size_t len = strlen(buf);
+	if (len + 1 > position) ws_moveCursor_n(WS_CURSOR_LEFT, len + 1 - position);
+}
+
+/**
+ * @internal
+ * @brief Pushes a command onto the front of the history, dropping the oldest entry if full.
+ * Consecutive duplicates aren't stored twice.
+ */
+static void ws_internal_pushHistory(const char* command) {
+	if (previous_commands_size > 0 && strcmp(previousCommands[0], command) == 0) return;
+
+	size_t last = (previous_commands_size < PREVIOUS_BUF_SIZE) ? previous_commands_size : PREVIOUS_BUF_SIZE - 1;
+	for (size_t i = last; i > 0; i--) {
+		memcpy(previousCommands[i], previousCommands[i - 1], MAX_COMMAND_BUF);
 	}
+
+	size_t len = strlen(command);
+	if (len >= MAX_COMMAND_BUF) len = MAX_COMMAND_BUF - 1;
+	memset(previousCommands[0], 0, MAX_COMMAND_BUF);
+	memcpy(previousCommands[0], command, len);
+
+	if (previous_commands_size < PREVIOUS_BUF_SIZE) previous_commands_size++;
+}
+
+#ifndef TAB_COMPLETION_LIMIT
+/**
+ * @brief Max number of candidates tab completion collects. Extra matches are ignored.
+ */
+#define TAB_COMPLETION_LIMIT 50
+#endif // TAB_COMPLETION_LIMIT
+
+/**
+ * @internal
+ * @brief Collects every command name/alias starting with `start`.
+ * @return Number of candidates written to list.
+ */
+static int ws_internal_collectCompletions(const char* start, const char** list, int list_max) {
+	int list_size = 0;
+	for (size_t i = 0; i < current_command_spot && list_size < list_max; i++) {
+		if (commands[i].command_name && ws_internal_startsWith(commands[i].command_name, start)) {
+			list[list_size++] = commands[i].command_name;
+		}
+		if (!commands[i].aliases) continue;
+
+		for (uint8_t alias_idx = 0; alias_idx < commands[i].alias_count && list_size < list_max; alias_idx++) {
+			const char* alias = commands[i].aliases[alias_idx];
+			if (!alias || !ws_internal_startsWith(alias, start)) continue;
+
+			bool already_in_list = false;
+			for (int j = 0; j < list_size; j++) {
+				if (strcmp(list[j], alias) == 0) {
+					already_in_list = true;
+					break;
+				}
+			}
+			if (!already_in_list) list[list_size++] = alias;
+		}
+	}
+	return list_size;
 }
 
 /**
@@ -2546,10 +2808,10 @@ void ws_cleanAll() {
 	ws_internal_cleanCommands();
 	ws_internal_cleanContext();
 	ws_internal_cleanColors();
-#ifndef NO_LOGGING
+#ifndef NO_WS_LOGGING
 	ws_internal_cleanLogger();
-#endif // NO_LOGGING
-	// ws_resetConsoleState();
+#endif // NO_WS_LOGGING
+	ws_internal_cleanCWD();
 }
 
 /**
@@ -2606,16 +2868,20 @@ ws_error_t ws_terminalMain() {
 			current_position = 1;
 			memset(oldCommand, 0, MAX_COMMAND_BUF);
 			memset(commandBuf, 0, MAX_COMMAND_BUF);
-#ifdef PRINTING_NEEDS_FLUSH
-			fflush(ws_out_stream);
-#endif
+			WS_FLUSH_OUTPUT;
 		}
 
+		// Every iteration starts from a freshly translated key, so nothing from the previous key can be re-processed.
+#ifdef THREADED_SUPPORT
+		// Another thread can stop us with ws_stopTerminal(), so poll and check the exit flag between keys.
 		if (!ws_internal_pollKey(&input)) {
-			// system_poll_loop();
-			busy_wait_ms(1);
+			ws_sleep(10);
 			continue;
 		}
+#else
+		// Nothing else can stop the terminal while we wait, so just block until there's a key.
+		ws_internal_waitKey(&input);
+#endif // THREADED_SUPPORT
 
 		// Any key other than tab breaks an in-progress completion.
 		if (input.type != WS_KEY_INPUT_TAB) tabPressed = false;
@@ -2628,15 +2894,13 @@ ws_error_t ws_terminalMain() {
 
 						if (history_index == -1) {
 							// Save whatever the user typed before entering history
-							memset(oldCommand, 0, MAX_COMMAND_BUF);
 							memcpy(oldCommand, commandBuf, MAX_COMMAND_BUF);
 							history_index = 0;
 						} else if (history_index < (int) previous_commands_size - 1) {
 							history_index++;
 						}
 
-						memset(commandBuf, 0, MAX_COMMAND_BUF);
-						memcpy(commandBuf, previousCommands[history_index], strlen(previousCommands[history_index]));
+						memcpy(commandBuf, previousCommands[history_index], MAX_COMMAND_BUF);
 						current_position = strlen(commandBuf) + 1;
 						ws_internal_redrawLine(commandBuf, current_position);
 						break;
@@ -2646,12 +2910,10 @@ ws_error_t ws_terminalMain() {
 
 						if (history_index > 0) {
 							history_index--;
-							memset(commandBuf, 0, MAX_COMMAND_BUF);
-							memcpy(commandBuf, previousCommands[history_index], strlen(previousCommands[history_index]));
+							memcpy(commandBuf, previousCommands[history_index], MAX_COMMAND_BUF);
 						} else {
 							// Returned to the original uncommitted command
 							history_index = -1;
-							memset(commandBuf, 0, MAX_COMMAND_BUF);
 							memcpy(commandBuf, oldCommand, MAX_COMMAND_BUF);
 						}
 						current_position = strlen(commandBuf) + 1;
@@ -2675,17 +2937,17 @@ ws_error_t ws_terminalMain() {
 				break;
 			}
 			case WS_KEY_INPUT_HOME: {
-				while (current_position > 1) {
-					current_position--;
-					ws_moveCursor(WS_CURSOR_LEFT);
+				if (current_position > 1) {
+					ws_moveCursor_n(WS_CURSOR_LEFT, current_position - 1);
+					current_position = 1;
 				}
 				break;
 			}
 			case WS_KEY_INPUT_END: {
 				size_t end = strlen(commandBuf) + 1;
-				while (current_position < end) {
-					current_position++;
-					ws_moveCursor(WS_CURSOR_RIGHT);
+				if (current_position < end) {
+					ws_moveCursor_n(WS_CURSOR_RIGHT, end - current_position);
+					current_position = end;
 				}
 				break;
 			}
@@ -2696,39 +2958,21 @@ ws_error_t ws_terminalMain() {
 					break;
 				}
 
-				if (previous_commands_size > 0) {
-					if (strcmp(previousCommands[0], commandBuf) != 0) {
-						for (size_t i = previous_commands_size; i > 0; i--) {
-							memcpy(previousCommands[i], previousCommands[i - 1], strlen(previousCommands[i - 1]));
-							memset(previousCommands[i - 1], 0, MAX_COMMAND_BUF);
-						}
-
-						if (previous_commands_size < PREVIOUS_BUF_SIZE) {
-							previous_commands_size++;
-						}
-					}
-					memcpy(previousCommands[0], commandBuf, strlen(commandBuf));
-				} else {
-					previous_commands_size++;
-					memcpy(previousCommands[0], commandBuf, strlen(commandBuf));
-				}
+				ws_internal_pushHistory(commandBuf);
 				ws_executeCommand(commandBuf);
-				commandBuf[0] = '\0';
 				newCommand = true;
 				break;
 			}
 			case WS_KEY_INPUT_BACKSPACE: {
-				if (strlen(commandBuf) == 0) break;
-				if (current_position <= 1) break;
-
 				size_t len = strlen(commandBuf);
-				for (size_t i = current_position - 2; i < len; i++) {
-					commandBuf[i] = commandBuf[i + 1];
-				}
-				commandBuf[len - 1] = '\0';
+				if (len == 0 || current_position <= 1) break;
 
+				// Shift everything from the cursor (inclusive of the terminator) one to the left.
+				memmove(&commandBuf[current_position - 2], &commandBuf[current_position - 1], len - current_position + 2);
 				current_position--;
-				if (current_position != (strlen(commandBuf) + 1)) {
+
+				if (current_position != len) {
+					// Cursor wasn't at the end, so the tail moved.
 					ws_internal_redrawLine(commandBuf, current_position);
 				} else {
 					ws_moveCursor(WS_CURSOR_LEFT);
@@ -2741,9 +2985,7 @@ ws_error_t ws_terminalMain() {
 				size_t len = strlen(commandBuf);
 				if (current_position > len) break; // Nothing under the cursor
 
-				for (size_t i = current_position - 1; i < len; i++) {
-					commandBuf[i] = commandBuf[i + 1];
-				}
+				memmove(&commandBuf[current_position - 1], &commandBuf[current_position], len - current_position + 1);
 				ws_internal_redrawLine(commandBuf, current_position);
 				break;
 			}
@@ -2760,55 +3002,36 @@ ws_error_t ws_terminalMain() {
 				break;
 			}
 			case WS_KEY_INPUT_CLEAR_SCREEN: {
-				ws_executeCommand("clear");
+				// Prefer a registered `clear` so custom clear commands are respected.
+				if (ws_internal_findCommand("clear")) {
+					ws_executeCommand("clear");
+				} else {
+					CLEAR_SCREEN;
+					ws_internal_updateColors();
+				}
 				ws_internal_redrawLine(commandBuf, current_position);
 				break;
 			}
 			case WS_KEY_INPUT_TAB: {
-				const char* list[50];
-				int list_size = 0;
-				for (int i = 0; i < command_size; i++) {
-					ws_setConsoleColors((ws_color_t) {WS_FG_BRIGHT_GREEN, WS_BG_DEFAULT});
-					if (commands[i].command_name && ws_internal_startsWith(commands[i].command_name, commandBuf)) {
-						list[list_size] = commands[i].command_name;
-						list_size++;
-					}
-
-					for (uint8_t alias_idx = 0; alias_idx < commands[i].alias_count; alias_idx++) {
-						if (commands[i].aliases[alias_idx] && ws_internal_startsWith(commands[i].aliases[alias_idx], commandBuf)) {
-							bool already_in_list = false;
-							for (int j = 0; j < list_size; j++) {
-								if (strcmp(list[j], commands[i].command_name) == 0) {
-									already_in_list = true;
-									break;
-								}
-							}
-							if (!already_in_list) {
-								list[list_size] = commands[i].aliases[alias_idx];
-								list_size++;
-							}
-						}
-					}
-					ws_setConsoleColors(ws_getDefaultColors());
-				}
+				const char* list[TAB_COMPLETION_LIMIT];
+				int list_size = ws_internal_collectCompletions(commandBuf, list, TAB_COMPLETION_LIMIT);
 
 				if (list_size == 1) {
-					size_t len = strlen(commandBuf);
 					const char* currentCommand = list[0];
-					for (size_t i = len; i < strlen(currentCommand); i++) {
-						printf("%c", currentCommand[i]);
+					size_t len = strlen(commandBuf);
+					size_t target = strlen(currentCommand);
+					for (size_t i = len; i < target; i++) {
 						ws_internal_strcat_c(commandBuf, currentCommand[i], MAX_COMMAND_BUF);
 					}
 					current_position = strlen(commandBuf) + 1;
+					ws_internal_redrawLine(commandBuf, current_position);
 					tabPressed = false;
 				} else if (tabPressed) {
 					if (list_size == 0) {
 						ws_setConsoleColors((ws_color_t) {WS_FG_BRIGHT_RED, WS_BG_DEFAULT});
 						printf("\nNo command starting with: %s\n", commandBuf);
-						memset(commandBuf, 0, MAX_COMMAND_BUF * sizeof(char));
-						commandBuf[0] = '\0';
 						newCommand = true;
-					} else if (list_size > 1) {
+					} else {
 						ws_setConsoleColors((ws_color_t) {WS_FG_YELLOW, WS_BG_DEFAULT});
 						printf("\n");
 						for (int i = 0; i < list_size; i++) {
@@ -2841,9 +3064,7 @@ ws_error_t ws_terminalMain() {
 			case WS_KEY_INPUT_ESCAPE:
 			default:                  break;
 		}
-#ifdef PRINTING_NEEDS_FLUSH
-		fflush(ws_out_stream);
-#endif
+		WS_FLUSH_OUTPUT;
 	}
 	return WS_NO_ERROR;
 }
@@ -2864,13 +3085,17 @@ ws_error_t ws_terminalMain() {
 bool ws_compareCommands(const ws_command_t c1, const ws_command_t c2) {
 	if (c1.aliases != c2.aliases) return false;
 	if (c1.alias_count != c2.alias_count) return false;
-	if (strcmp(c1.command_name, c2.command_name) != 0) return false;
+	if (c1.command_name != c2.command_name) {
+		if (!c1.command_name || !c2.command_name) return false;
+		if (strcmp(c1.command_name, c2.command_name) != 0) return false;
+	}
 	if (c1.help_func != c2.help_func) return false;
 	if (c1.main_void != c2.main_void) return false;
 	if (c1.main_func != c2.main_func) return false;
 	if (c1.env_func != c2.env_func) return false;
 	if (c1.arguments != c2.arguments) return false;
 	if (c1.arguments_count != c2.arguments_count) return false;
+	if (c1.description != c2.description) return false;
 	if (c1.subcommands != c2.subcommands) return false;
 	if (c1.subcommands_count != c2.subcommands_count) return false;
 	return true;
@@ -2898,6 +3123,7 @@ bool ws_promptUser(const char* format, ...) {
 	va_end(arg);
 
 	printf(" [Y/n] ");
+	WS_FLUSH_OUTPUT;
 
 	ws_key_input_t input;
 	char first_input = 0;
@@ -2909,6 +3135,7 @@ bool ws_promptUser(const char* format, ...) {
 		}
 		if (input.type == WS_KEY_INPUT_CANCEL || input.type == WS_KEY_INPUT_ESCAPE) {
 			printf("\n");
+			WS_FLUSH_OUTPUT;
 			return false;
 		}
 		if (input.type == WS_KEY_INPUT_BACKSPACE) {
@@ -2917,14 +3144,20 @@ bool ws_promptUser(const char* format, ...) {
 				ws_moveCursor(WS_CURSOR_LEFT);
 				printf(" ");
 				ws_moveCursor(WS_CURSOR_LEFT);
+				WS_FLUSH_OUTPUT;
 			}
 			continue;
 		}
 		if (input.type != WS_KEY_INPUT_CHAR) continue;
 
-		if (first_input == 0) first_input = input.character;
+		// Only the first character is kept and echoed, so backspace always has exactly one character to remove.
+		if (first_input != 0) continue;
+		first_input = input.character;
 		printf("%c", input.character);
+		WS_FLUSH_OUTPUT;
 	}
+
+	WS_FLUSH_OUTPUT;
 
 	return (first_input == 'Y' || first_input == 'y');
 }

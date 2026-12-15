@@ -873,11 +873,15 @@ uintptr_t mapSequentialKernelPagesWithFlags(size_t pages, uintptr_t phys_base_ad
 }
 
 uintptr_t vmm_map_sequential_pages(size_t pages) {
+	if (pages == 0) return 0;
 	uintptr_t phys = pmm_alloc_contiguous(pages * (PAGE_2MB_SIZE / PAGE_4KB_SIZE));
 	if (!phys) {
 		panic_s("Out of physical memory.");
 	}
-	return mapSequentialKernelPagesWithFlags(pages, phys, BIT_WRITE);
+	// return mapSequentialKernelPagesWithFlags(pages, phys, BIT_WRITE);
+	uintptr_t virt = arena_map(phys, pages * PAGE_2MB_SIZE, BIT_WRITE);
+	if (!virt) panic_s("Kernel has run out of virtual memory space.");
+	return virt;
 }
 
 uintptr_t mapKernelLocation(uintptr_t addr, size_t len) { return map_physical(addr, len, BIT_WRITE, true); }

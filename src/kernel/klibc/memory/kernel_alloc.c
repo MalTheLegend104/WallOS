@@ -235,7 +235,8 @@ static slab_header_t* initSlabDMA(uint64_t object_size, uint32_t zone, uint64_t 
 	uintptr_t phys = (zone & DMA_ZONE_32BIT) ? pmm_alloc_2mb_32bit() : pmm_alloc_2mb_sequential(1);
 	if (!phys) return NULL;
 
-	uintptr_t base = mapSequentialKernelPagesWithFlags(1, phys, map_flags);
+	// uintptr_t base = mapSequentialKernelPagesWithFlags(1, phys, map_flags);
+	uintptr_t base = mapKernelLocationWithFlags(phys, PAGE_2MB_SIZE, map_flags);
 	if (!base) return NULL;
 
 	slab_header_t* header = (slab_header_t*) base;

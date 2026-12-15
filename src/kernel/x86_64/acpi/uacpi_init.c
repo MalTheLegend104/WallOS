@@ -33,12 +33,14 @@ static volatile bool sleep_button_pressed = false;
 /* Fixed hardware event handlers (run from SCI interrupt context) */
 
 static uacpi_interrupt_ret uacpi_fixed_power_button_handler(uacpi_handle ctx) {
+	(void) ctx;
 	power_button_pressed = true;
 	printf("Power button handler invoked\n");
 	return UACPI_INTERRUPT_HANDLED;
 }
 
 static uacpi_interrupt_ret uacpi_fixed_sleep_button_handler(uacpi_handle ctx) {
+	(void) ctx;
 	sleep_button_pressed = true;
 	return UACPI_INTERRUPT_HANDLED;
 }
@@ -46,6 +48,7 @@ static uacpi_interrupt_ret uacpi_fixed_sleep_button_handler(uacpi_handle ctx) {
 /* Control-method device notify handler (deferred work queue) */
 
 static uacpi_status uacpi_system_notify_handler(uacpi_handle ctx, uacpi_namespace_node* node, uacpi_u64 value) {
+	(void) ctx;
 	if (value != 0x80) { // 0x80 = Device-Specific generic notify
 		return UACPI_STATUS_OK;
 	}
@@ -385,6 +388,8 @@ void print_acpi_device_info(const char* path) {
 }
 
 uacpi_iteration_decision uacpi_match_cb(void* user, struct uacpi_installed_table* tbl, uacpi_size idx) {
+	(void) user;
+	(void) tbl;
 	struct acpi_sdt_hdr hdr = tbl->hdr;
 
 	printf("Table %llu: %.4s | OEM ID: %.6s | OEM Table ID: %.8s\n",

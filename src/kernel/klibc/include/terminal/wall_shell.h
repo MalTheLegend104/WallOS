@@ -62,6 +62,22 @@ extern "C" {
 #define MAX_COMMAND_BUF 256
 #endif // MAX_COMMAND_BUF
 
+#ifndef WS_MAX_PATH
+/**
+ * @brief Size (including the null terminator) of the buffer holding the shell's current working directory.
+ *
+ * ws_resolvePath() uses a scratch buffer of twice this size on the stack, so keep it reasonable on small targets.
+ */
+#define WS_MAX_PATH 256
+#endif // WS_MAX_PATH
+
+#ifndef DEFAULT_TERMINAL_WIDTH
+/**
+ * @brief Terminal width (in characters) used by `help` when GET_TERMINAL_WIDTH isn't defined in ws_config.h.
+ */
+#define DEFAULT_TERMINAL_WIDTH 80
+#endif // DEFAULT_TERMINAL_WIDTH
+
 #ifdef THREADED_SUPPORT
 #ifdef DISABLE_MALLOC
 #error "Threaded support can't exist without malloc."
@@ -153,7 +169,8 @@ extern "C" {
 		WS_COMMAND_LIMIT_REACHED,
 		WS_OUT_STREAM_NOT_SET,
 		WS_WS_SETUP_ERROR,
-		WS_UNBALANCED_QUOTES //< The arguments to the function have an uneven amount of double quotes.
+		WS_UNBALANCED_QUOTES, //< The arguments to the function have an uneven amount of double quotes.
+		WS_COMMAND_TOO_LONG   //< The command passed to ws_executeCommand() doesn't fit in MAX_COMMAND_BUF.
 	} ws_error_t;
 
 	// Opaque handle for parsed command execution context
@@ -272,6 +289,7 @@ extern "C" {
 		 * If a command has subcommands and no main function, running it bare (or with an unknown subcommand) prints help.
 		 * If it does have a main function, unmatched arguments are passed to that function as normal.
 		 * Subcommands may themselves have subcommands.
+		 * The array must outlive the registration.
 		 */
 		const struct ws_command* subcommands;
 		size_t subcommands_count;
@@ -430,7 +448,7 @@ extern "C" {
 	/* General operations */
 	ws_error_t ws_registerCommand(const ws_command_t c);
 	void ws_deregisterCommand(const ws_command_t c);
-	ws_error_t ws_executeCommand(char* commandBuf);
+	ws_error_t ws_executeCommand(const char* command);
 	ws_error_t ws_terminalMain();
 
 	/* Console Setup */

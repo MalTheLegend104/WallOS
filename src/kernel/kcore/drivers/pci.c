@@ -1,17 +1,17 @@
 #include <stdint.h>
-#include <stdlib.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include <acpi/acpi_api.h>
 #include <cpu_io.h>
 
-#include <memory/virtual_mem.h>
-#include <memory/kernel_alloc.h>
 #include <device/device_manager.h>
+#include <memory/kernel_alloc.h>
+#include <memory/virtual_mem.h>
 
-#include <drivers/serial.h>
 #include <drivers/pci.h>
+#include <drivers/serial.h>
 // This is auto-generated using <proj_root>/tools/pci_dev/pci_dev.py
 #include <drivers/pci_dev.h>
 
@@ -50,7 +50,7 @@ char* alloc_device_name(const char* short_name) {
 /* Due to the way I've structured the VMM, a local cache of virtual pages and corresponding addresses is the best way to deal with the needed MMIO regions.
  * This prevents a ton of unnecessary mapping if the MMIO region is overlapped with another 2MB page.
  */
-// I arbitrarily chose 64, I don't think we'll need anywhere near 128MB of virtual address space for this. 
+// I arbitrarily chose 64, I don't think we'll need anywhere near 128MB of virtual address space for this.
 #define PCI_MMIO_CACHE_SIZE 64
 
 typedef struct {
@@ -82,10 +82,12 @@ uintptr_t pci_get_or_map_page(uintptr_t phys_addr) {
 		panic_s("PCI MMIO page cache exhausted.");
 	}
 
-	uintptr_t virt_base = mapSequentialKernelPagesWithFlags(1, phys_base, PDE_FLAGS_UC_2MB);
+
+	// uintptr_t virt_base = mapSequentialKernelPagesWithFlags(1, phys_base, PDE_FLAGS_UC_2MB);
+	uintptr_t virt_base = mapKernelLocationWithFlags(phys_base, PAGE_2MB_SIZE, PDE_FLAGS_UC_2MB);
 	if (!virt_base) panic_s("Failed to map PCI MMIO page.");
 
-	pci_mmio_cache[pci_mmio_cache_count++] = (PCIMMIOMapping){ phys_base, virt_base };
+	pci_mmio_cache[pci_mmio_cache_count++] = (PCIMMIOMapping) {phys_base, virt_base};
 
 	return virt_base + (phys_addr - phys_base);
 }
@@ -285,11 +287,16 @@ wallos_device_t* check_device(MCFGEntry* entry, uint8_t bus, uint8_t device, wal
 		// printf_serial("[PCI] Created device: 0x%llx\r\n", dev);
 		printf_serial(
 			"[PCI] [%02x:%02x.%u](%04x:%04x) %-22s %-30s [%s][%02x:%02x]\r\n",
-			bus, device, func,
-			vendor_id, device_id,
-			vendor_name, device_name,
+			bus,
+			device,
+			func,
+			vendor_id,
+			device_id,
+			vendor_name,
+			device_name,
 			class_name,
-			base_class, sub_class
+			base_class,
+			sub_class
 		);
 
 		// Check Header Type to see if it's a multi-function device
@@ -328,7 +335,7 @@ void scan_bus(MCFGEntry* entry, uint8_t bus, wallos_device_t* parent) {
 		uint32_t reg0 = (entry) ? pci_read_mcfg(entry, bus, dev, 0, 0) : pci_read_legacy(bus, dev, 0, 0);
 		if ((reg0 & 0xFFFF) == 0xFFFF) continue;
 
-		// Parse all functions of this device. 
+		// Parse all functions of this device.
 		// check_device will handle recursion if it finds a bridge
 		check_device(entry, bus, dev, parent);
 	}
@@ -425,8 +432,7 @@ void pci_config_write16(uint8_t bus, uint8_t slot, uint8_t func, uint8_t offset,
 	pci_config_write32(bus, slot, func, offset & ~0x3, (old & mask) | ((uint32_t) value << shift));
 }
 
-void pci_config_write8(uint8_t bus, uint8_t slot, uint8_t func,
-	uint8_t offset, uint8_t value) {
+void pci_config_write8(uint8_t bus, uint8_t slot, uint8_t func, uint8_t offset, uint8_t value) {
 	uint32_t shift = (offset & 3) * 8;
 	uint32_t mask = ~(0xFFu << shift);
 	uint32_t old = pci_config_read32(bus, slot, func, offset & ~0x3);
@@ -441,11 +447,10 @@ void pci_config_write8(uint8_t bus, uint8_t slot, uint8_t func,
  * @param is_io_out  Optional; set to 1 if the BAR is I/O space, 0 if memory.
  * @param is_64_out  Optional; set to 1 if this is a 64-bit memory BAR.
  */
-uintptr_t pci_read_bar(uint8_t bus, uint8_t slot, uint8_t func,
-	uint8_t bar_index, int* is_io_out, int* is_64_out) {
+uintptr_t pci_read_bar(uint8_t bus, uint8_t slot, uint8_t func, uint8_t bar_index, int* is_io_out, int* is_64_out) {
 	if (bar_index > 5) return 0;
 
-	uint8_t  offset = 0x10 + bar_index * 4;
+	uint8_t offset = 0x10 + bar_index * 4;
 	uint32_t bar = pci_config_read32(bus, slot, func, offset);
 
 	if (bar == 0 || bar == 0xFFFFFFFF) return 0;
@@ -482,7 +487,7 @@ uintptr_t pci_read_bar(uint8_t bus, uint8_t slot, uint8_t func,
 size_t pci_bar_size(uint8_t bus, uint8_t slot, uint8_t func, uint8_t bar_index) {
 	if (bar_index > 5) return 0;
 
-	uint8_t  offset = 0x10 + bar_index * 4;
+	uint8_t offset = 0x10 + bar_index * 4;
 	uint32_t original = pci_config_read32(bus, slot, func, offset);
 
 	if (original == 0 || original == 0xFFFFFFFF) return 0;

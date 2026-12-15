@@ -1,15 +1,15 @@
-#include <terminal/commands/system_commands.h>
 #include <acpi/acpi_api.h>
+#include <terminal/commands/system_commands.h>
 
-#include <string.h>
 #include <stdlib.h>
+#include <string.h>
 #include <system/timer.h>
 #include <terminal/wall_shell.h>
 
-extern "C" const ws_command_argument_t power_state_args[] = {
-	{ WS_ARG_TYPE_GENERIC, false, "time", NULL, "\"now\", or the amount of time to wait before acting." },
+const ws_command_argument_t power_state_args[] = {
+	{WS_ARG_TYPE_GENERIC, false, "time", NULL, "\"now\", or the amount of time to wait before acting."},
 };
-extern "C" const size_t power_state_args_count = sizeof(power_state_args) / sizeof(power_state_args[0]);
+const size_t power_state_args_count = sizeof(power_state_args) / sizeof(power_state_args[0]);
 
 int shutdown_command(int argc, char** argv) {
 	// Time in seconds

@@ -18,6 +18,7 @@
 #include <drivers/serial.h>
 #include <drivers/usb/hosts/xhci.h>
 #include <drivers/usb/usb_core.h>
+#include <wallos_attributes.h>
 
 // ------------------------------------------------------------------------------------------------
 // ------------------------------------------------------------------------------------------------
@@ -1693,7 +1694,7 @@ static bool xhci_cancel_pending_transfer(xhci_controller_t* hc, xhci_device_t* x
 // Transfer execution
 // ------------------------------------------------------------------------------------------------
 // ------------------------------------------------------------------------------------------------
-
+WALLOS_UNUSED
 static void xhci_dump_transfer_timeout_diagnostics(xhci_controller_t* hc, xhci_device_t* xdev, xhci_endpoint_t* xep, usb_device_t* dev) {
 	printf_serial("[xHCI][DIAG] transfer timeout diagnostics (slot=%u dci=%u port=%u)\r\n", xdev->slot_id, xep->dci, dev ? dev->port : 0xFF);
 

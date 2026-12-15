@@ -14,18 +14,15 @@
 #include <terminal/terminal.h>
 #include <terminal/wall_shell.h>
 
-extern "C" {
-	extern uint64_t kernel_end;
-	int meminfo(int argc, char** argv);
-}
+
+extern uint64_t kernel_end;
+int meminfo(int argc, char** argv);
 
 extern size_t mem_map_size;
 
 const mmap_info* memory_info;
 
-// Defined with extern "C" linkage so it can be referenced from system_commands.c
-// (a plain C translation unit) in registerSystemCommands().
-extern "C" const ws_command_argument_t meminfo_args[] = {
+const ws_command_argument_t meminfo_args[] = {
 	{WS_ARG_TYPE_FLAG, false, "--total", "-t", "Prints the amount of total system memory."},
 	{WS_ARG_TYPE_FLAG, false, "--usable", "-u", "Prints the amount of usable system memory."},
 	{WS_ARG_TYPE_FLAG, false, "--reserved", "-r", "Prints the amount of reserved system memory."},
@@ -34,7 +31,7 @@ extern "C" const ws_command_argument_t meminfo_args[] = {
 	{WS_ARG_TYPE_FLAG, false, "--free-physical", "-fp", "Prints the amount of free physical memory."},
 	{WS_ARG_TYPE_FLAG, false, "--used-physical", "-up", "Prints the amount of used physical memory."},
 };
-extern "C" const size_t meminfo_args_count = sizeof(meminfo_args) / sizeof(meminfo_args[0]);
+const size_t meminfo_args_count = sizeof(meminfo_args) / sizeof(meminfo_args[0]);
 
 void printTotal() {
 	printf_color(PRINT_COLOR_PINK, PRINT_DEFAULT_BG, "Total Memory:\n");
